@@ -1,6 +1,6 @@
 # Persona 3 Reload Discord Rich Presence (`p3rpc.rpc`)
 
-A customizable [Reloaded-II](https://github.com/Reloaded-Project/Reloaded-II) Discord Rich Presence mod for **Persona 3 Reload (PC / Steam & Game Pass)** (`P3R.exe`) — supporting both the **Main Story** and **Episode Aigis -The Answer-**, ported with full feature parity from my other mod [J1gno/P5R-Discord-Rich-Presence](https://github.com/J1gno/P5R-Discord-Rich-Presence).
+A customizable [Reloaded-II](https://github.com/Reloaded-Project/Reloaded-II) Discord Rich Presence mod for **Persona 3 Reload (PC / Steam)** (`P3R.exe`) — supporting both the **Main Story** and **Episode Aigis -The Answer-**, ported with full feature parity from my other mod [J1gno/P5R-Discord-Rich-Presence](https://github.com/J1gno/P5R-Discord-Rich-Presence).
 
 ## Features
 - **Works Out of the Box:** Just install via Reloaded-II / GameBanana 1-Click Install and play — no Discord setup required.
