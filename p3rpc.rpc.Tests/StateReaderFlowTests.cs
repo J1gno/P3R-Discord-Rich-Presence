@@ -221,6 +221,156 @@ public class StateReaderFlowTests
         Assert.Equal("Turning the Calendar", Mod.BuildPresence(calState, config, SessionStart, null).Details);
     }
 
+    [Fact]
+    public void BootSplash_Seq9AndUninitializedField101_StaysOnTitleScreenWithoutFlashingGekkoukan()
+    {
+        // Reproduces exact live-log startup frame before Title Screen: seq=9, field=101_101, date=4/1, time=0, lv=0.
+        var harness = new FakeP3RHarness
+        {
+            RawSequenceId = (int)P3RSequenceType.Boot,
+            DaysSinceApril1 = 0,
+            RawMonth = 4,
+            RawDay = 1,
+            RawTimeOfDay = 0,
+            FieldMajor = 101,
+            FieldMinor = 101,
+            PlayerLevel = 0,
+            Yen = 0
+        };
+
+        using var reader = harness.CreateReader();
+        var config = new Config();
+
+        var bootState = reader.ReadState();
+        Assert.Equal(P3RActivityKind.MainMenu, bootState.Activity);
+        Assert.Equal("On the Title Screen", Mod.BuildPresence(bootState, config, SessionStart, null).Details);
+
+        // Even if sequence momentarily reads unknown (-1) with uninitialized field=101_101 / time=0 / lv=0 before entering game:
+        harness.RawSequenceId = -1;
+        var uninitState = reader.ReadState();
+        Assert.Equal(P3RActivityKind.MainMenu, uninitState.Activity);
+
+        // Once real gameplay loads (seq=5, field=102_102, Evening, Lv. 99), transitions cleanly into the dorm.
+        harness.RawSequenceId = (int)P3RSequenceType.Field;
+        harness.DaysSinceApril1 = 77;
+        harness.RawMonth = 6;
+        harness.RawDay = 17;
+        harness.RawTimeOfDay = (int)P3RTimeOfDay.Evening;
+        harness.FieldMajor = 102;
+        harness.FieldMinor = 102;
+        harness.PlayerLevel = 99;
+        var dormState = reader.ReadState();
+        Assert.Equal("Iwatodai Dorm - Lounge", Mod.BuildPresence(dormState, config, SessionStart, null).Details);
+    }
+
+    [Fact]
+    public void ProceduralDungeonMajors_299And499_ResolveFloorsAndTartarusShadowBattle()
+    {
+        // Live P3R procedural Tartarus floors report seq=5(Field), field=299_<floor>.
+        var harness = new FakeP3RHarness
+        {
+            RawSequenceId = (int)P3RSequenceType.Field,
+            DaysSinceApril1 = 77, // June 17
+            RawMonth = 6,
+            RawDay = 17,
+            RawMoonAge = 23,
+            RawTimeOfDay = (int)P3RTimeOfDay.DarkHour,
+            FieldMajor = 299,
+            FieldMinor = 68,
+            IsDungeonActive = false, // Even if g_DungeonObj momentarily lags, 299_68 must resolve Arqa Floor 68F!
+            DungeonFloorNo = 0,
+            PlayerLevel = 99,
+            Yen = 56194
+        };
+
+        using var reader = harness.CreateReader(readYen: true);
+        var config = new Config { HideSpoilers = true, ShowYen = true };
+
+        var arqa = reader.ReadState();
+        Assert.Equal("Tartarus: Arqa - Floor 68F", Mod.BuildPresence(arqa, config, SessionStart, null).Details);
+        Assert.Equal(68, arqa.DungeonFloor);
+
+        // Normal Tartarus shadow encounter on Thebel 2F (field=299_2, BattleType=0, IsBossFlag=false).
+        harness.FieldMajor = 299;
+        harness.FieldMinor = 2;
+        harness.IsDungeonActive = true;
+        harness.DungeonFloorNo = 2;
+        var thebel = reader.ReadState();
+        Assert.Equal("Tartarus: Thebel - Floor 2F", Mod.BuildPresence(thebel, config, SessionStart, null).Details);
+
+        harness.IsBattleActive = true;
+        harness.BattleType = 0;
+        harness.EncounterId = 105;
+        var shadowFight = reader.ReadState();
+        var fightPresence = Mod.BuildPresence(shadowFight, config, SessionStart, BattleStart);
+        Assert.Equal("In Battle - Tartarus: Thebel", fightPresence.Details);
+        Assert.Equal("Lv. 99 | Floor 2F | ¥56,194", fightPresence.State);
+
+        // Procedural Abyss of Time floor 499_18 -> Cocytus B6F.
+        var astrea499 = P3RStateReader.ResolveFieldInfo(
+            499, 18, P3RSequenceType.Field, isDungeonActive: false, dungeonFloorNo: 0,
+            isEpisodeAigis: true, isStoryBoss: false, isEndgameDate: false);
+        Assert.Equal(P3RActivityKind.AbyssOfTime, astrea499.Activity);
+        Assert.Equal("Abyss of Time: Cocytus", astrea499.BlockName);
+        Assert.Equal("B6F", astrea499.FloorName);
+    }
+
+    [Fact]
+    public void VelvetRoomAndShop_FieldZero_StopsDebugLogSpamAcrossIdleTicks()
+    {
+        var harness = new FakeP3RHarness
+        {
+            RawSequenceId = (int)P3RSequenceType.Field,
+            DaysSinceApril1 = 77,
+            RawMonth = 6,
+            RawDay = 17,
+            RawTimeOfDay = (int)P3RTimeOfDay.Evening,
+            FieldMajor = 103,
+            FieldMinor = 101,
+            PlayerLevel = 99,
+            Yen = 56194
+        };
+
+        int logCount = 0;
+        var countingLogger = CountingLoggerProxy.Create(() => logCount++);
+        using var reader = new P3RStateReader(countingLogger, () => true, () => true, () => true, () => true, harness);
+
+        reader.ReadState(); // Enters Paulownia Mall (1 log)
+        harness.RawSequenceId = (int)P3RSequenceType.VelvetRoom;
+        harness.FieldMajor = 0;
+        harness.FieldMinor = 0;
+
+        reader.ReadState(); // Enters Velvet Room (1 log)
+        int afterEnter = logCount;
+
+        // 5 consecutive idle polls in Velvet Room with field=0_0 must produce ZERO additional logs!
+        for (int i = 0; i < 5; i++)
+            reader.ReadState();
+
+        Assert.Equal(afterEnter, logCount);
+    }
+
+    public class CountingLoggerProxy : DispatchProxy
+    {
+        private Action? _onWrite;
+
+        public static ILogger Create(Action onWrite)
+        {
+            var proxy = Create<ILogger, CountingLoggerProxy>();
+            ((CountingLoggerProxy)(object)proxy)._onWrite = onWrite;
+            return proxy;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name.StartsWith("Write", StringComparison.Ordinal) == true)
+                _onWrite?.Invoke();
+            return targetMethod?.ReturnType is { IsValueType: true } rt && rt != typeof(void)
+                ? Activator.CreateInstance(rt)
+                : null;
+        }
+    }
+
     private sealed class FakeP3RHarness : IP3RMemorySnapshotSource
     {
         public bool HasEngine { get; set; } = true;
@@ -266,6 +416,8 @@ public class StateReaderFlowTests
         public static ILogger Create() => Create<ILogger, NoOpLoggerProxy>();
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
-            targetMethod?.ReturnType.IsValueType == true ? Activator.CreateInstance(targetMethod.ReturnType) : null;
+            targetMethod?.ReturnType is { IsValueType: true } rt && rt != typeof(void)
+                ? Activator.CreateInstance(rt)
+                : null;
     }
 }

@@ -65,10 +65,7 @@ public sealed class Mod : ModBase
             startupScanner,
             sharedScans,
             _logger,
-            () => _configuration.DebugLogging,
-            () => _configuration.DisplayStyle != PresenceDisplayStyle.Minimal && _configuration.ShowMoonPhase,
-            () => _configuration.DisplayStyle != PresenceDisplayStyle.Minimal && _configuration.ShowPlayerLevel,
-            () => _configuration.DisplayStyle != PresenceDisplayStyle.Minimal && _configuration.ShowYen);
+            () => _configuration.DebugLogging);
 
         _stateReader.SequenceTransitionDetected += OnSequenceTransitionDetected;
 
@@ -137,9 +134,15 @@ public sealed class Mod : ModBase
             _stateReader.InvalidateCache();
 
             if (!_isSuspended && cachedState != null)
+            {
                 ApplyPresenceLocked(cachedState);
+                if (!cachedState.HasPlayerStats)
+                    _pollTimer?.Change(0, newIntervalMs);
+            }
             else if (!_isSuspended)
+            {
                 _pollTimer?.Change(0, newIntervalMs);
+            }
         }
     }
 
@@ -193,13 +196,9 @@ public sealed class Mod : ModBase
         if (_discordClient != null && !_discordClient.IsDisposed)
             return true;
 
-        var appId = _configuration.DiscordApplicationId?.Trim() ?? string.Empty;
-        if (string.IsNullOrEmpty(appId))
-        {
-            _logger.WriteLine($"[{_modConfig.ModId}] Discord Application ID is empty. Paste your P3R Discord Application ID in Reloaded-II's Configure Mod -> Advanced.", Color.Orange);
-            _nextReconnectAttemptUtc = DateTime.UtcNow.AddSeconds(ReconnectDelaySeconds);
-            return false;
-        }
+        var appId = string.IsNullOrWhiteSpace(_configuration.DiscordApplicationId)
+            ? Config.DefaultDiscordApplicationId
+            : _configuration.DiscordApplicationId.Trim();
 
         try
         {

@@ -48,6 +48,7 @@ public enum P3RSequenceType
     WeaponShop = 6,
     ItemShop = 7,
     VelvetRoom = 8,
+    Boot = 9,
     Title = 10,
     Dungeon = 11,
     AntiqueShop = 12,
@@ -202,7 +203,13 @@ public sealed class P3RStateReader : IDisposable
         public const string DungeonFloorPattern =
             "40 53 48 83 EC 20 33 C0 48 8B D9 48 39 05 ?? ?? ?? ?? 74 05 E8 ?? ?? ?? ?? 8B D0 48 8B CB E8 ?? ?? ?? ?? B8 01 00 00 00";
 
-        // StartBattle (CALL_FIELDBATTLE / CALL_EVENTBATTLE) -> extracts g_BattleActor** (non-null while in combat).
+        // AFldOperator battle check -> follows IsBtlManagerLive (g_BtlManager**) and ABtlManager::IsBattleInProgress
+        // (mBattleControl_ offset 0x278, mState_ offset 0x2C0). Covers ALL battles (Tartarus, Abyss, Full Moon, Story).
+        public const string BtlManagerScanId = "P3R_BtlManager";
+        public const string BtlManagerPattern =
+            "E8 ?? ?? ?? ?? 3C 01 75 11 E8 ?? ?? ?? ?? 48 8B C8 E8 ?? ?? ?? ?? 3C 01 74 0A C7 83 ?? ?? 00 00 03 00 00 00";
+
+        // StartBattle (CALL_FIELDBATTLE / CALL_EVENTBATTLE) -> extracts g_BattleActor** (BtlScriptCommandEventBattle for event/boss metadata).
         public const string BattleActorScanId = "P3R_BattleActor";
         public const string BattleActorPattern =
             "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 81 EC 80 00 00 00 48 8B 1D ?? ?? ?? ?? 41 8B E9";
@@ -240,8 +247,10 @@ public sealed class P3RStateReader : IDisposable
         public const int FldSubMinorOffset = 0x58;
         public const int FldSubOperatorOffset = 0x100;
         public const int FldOperatorStateOffset = 0x284;
+        public const int FldOperatorStateBattle = 11;        // EFldOperatorState::Battle
 
-        public const int BattleActorTypeOffset = 0x28C;      // 0 = Field Battle, 1 = Event/Story Battle
+        public const int BtlMgrEncountIdDeltaFromState = 0x28; // ABtlManager.mEncountParam_.EncountId (0x298) vs mState_ (0x2C0)
+        public const int BattleActorTypeOffset = 0x28C;        // 0 = Field Battle, 1 = Event/Story Battle
         public const int BattleActorEncounterIdOffset = 0x290;
         public const int BattleActorCoreCompOffset = 0x2C8;
     }
@@ -331,7 +340,7 @@ public sealed class P3RStateReader : IDisposable
         _isDebugEnabled = isDebugEnabled;
         _shouldReadMoonPhase = shouldReadMoonPhase ?? (() => true);
         _shouldReadLevel = shouldReadLevel ?? (() => true);
-        _shouldReadYen = shouldReadYen ?? (() => false);
+        _shouldReadYen = shouldReadYen ?? (() => true);
 
         if (snapshotSource != null)
         {
@@ -346,10 +355,7 @@ public sealed class P3RStateReader : IDisposable
                 startupScanner,
                 sharedScans,
                 _logger,
-                _isDebugEnabled,
-                _shouldReadMoonPhase,
-                _shouldReadLevel,
-                _shouldReadYen);
+                _isDebugEnabled);
         }
     }
 
@@ -379,18 +385,23 @@ public sealed class P3RStateReader : IDisposable
             }
             _lastEpisodeAigis = raw.IsEpisodeAigis;
 
-            // Title screen (Base Game or Episode Aigis).
-            if (sequence is P3RSequenceType.Title or P3RSequenceType.AstreaTitle ||
-                (!_hasEnteredGame && !raw.IsBattleActive && !raw.IsDungeonActive &&
-                 raw.FieldMajor <= 0 && raw.DaysSinceApril1 <= 0 && !raw.IsMoviePlaying))
+            // Boot splash & Title screen (Base Game or Episode Aigis).
+            // Before entering gameplay, UFldManagerSubsystem defaults to field 101_101 with 4/1, time=Unknown, lv=0;
+            // suppress that uninitialized frame so Gekkoukan High never flashes before the Title Screen.
+            bool isPreGameUninitialized = !_hasEnteredGame && !raw.IsBattleActive && !raw.IsDungeonActive && !raw.IsMoviePlaying &&
+                ((raw.FieldMajor <= 0 && raw.DaysSinceApril1 <= 0) ||
+                 (raw.PlayerLevel <= 0 && raw.RawTimeOfDay <= 0 && sequence == P3RSequenceType.None));
+
+            if (sequence is P3RSequenceType.Boot or P3RSequenceType.Title or P3RSequenceType.AstreaTitle || isPreGameUninitialized)
             {
                 bool wasPlaying = _hasEnteredGame;
-                ResetSessionCaches(sequence == P3RSequenceType.AstreaTitle ? P3RSequenceType.AstreaTitle : P3RSequenceType.Title);
+                var menuSeq = sequence == P3RSequenceType.AstreaTitle ? P3RSequenceType.AstreaTitle : P3RSequenceType.Title;
+                ResetSessionCaches(menuSeq);
                 _lastStableState = P3RGameState.MainMenuDefault with
                 {
                     IsReady = true,
                     IsEpisodeAigis = raw.IsEpisodeAigis,
-                    Sequence = sequence == P3RSequenceType.AstreaTitle ? P3RSequenceType.AstreaTitle : P3RSequenceType.Title
+                    Sequence = menuSeq
                 };
                 if (wasPlaying)
                     SequenceTransitionDetected?.Invoke(_lastStableState.Sequence);
@@ -543,36 +554,42 @@ public sealed class P3RStateReader : IDisposable
             {
                 bool isColosseo = IsColosseumEncounter(raw.EncounterId);
                 bool isStoryBoss = raw.IsBossFlag || raw.BattleType == 1 || isColosseo;
+                int effectiveFloor = ResolveEffectiveFloor(raw.FieldMajor, raw.FieldMinor, raw.DungeonFloorNo);
 
                 // Refresh dungeon snapshot if live dungeon/field info is already populated when combat starts.
-                if ((raw.IsDungeonActive && raw.DungeonFloorNo > 0) || IsDungeonFieldMajor(raw.FieldMajor))
+                if ((raw.IsDungeonActive && effectiveFloor > 0) || IsDungeonFieldMajor(raw.FieldMajor))
                 {
                     var liveInfo = ResolveFieldInfo(
                         raw.FieldMajor, raw.FieldMinor, P3RSequenceType.Field,
-                        raw.IsDungeonActive, raw.DungeonFloorNo, raw.IsEpisodeAigis,
+                        raw.IsDungeonActive, effectiveFloor, raw.IsEpisodeAigis,
                         isStoryBoss: false, isEndgameDate, _lastFieldContext, timeOfDay, dayOfWeek);
-                    UpdateDungeonSnapshotFromResolved(raw.FieldMajor, raw.FieldMinor, liveInfo, raw.DungeonFloorNo);
+                    UpdateDungeonSnapshotFromResolved(raw.FieldMajor, raw.FieldMinor, liveInfo, effectiveFloor);
                 }
 
                 var battleState = BuildBattleState(
                     _lastStableState, sequence, raw.IsEpisodeAigis,
                     month, day, date, dayOfWeek, timeOfDay, isEndgameDate, isDateUnknown,
                     raw.RawMoonAge, moonPhase,
-                    raw.FieldMajor, raw.FieldMinor, raw.IsDungeonActive, raw.DungeonFloorNo,
+                    raw.FieldMajor, raw.FieldMinor, raw.IsDungeonActive, effectiveFloor,
                     isStoryBoss, isColosseo, raw.EncounterId, _activeBattleId,
                     _cachedLevel, _cachedYen, _hasPlayerStatsCache,
                     _lastDungeonSnapshot, _lastFieldContext);
 
                 bool enteredBattle = !_wasInBattle;
+                if (enteredBattle || raw.EncounterId != _lastStableState.EncounterId)
+                {
+                    LogDebug($"Raw state -> BATTLE (id={_activeBattleId}, enc={raw.EncounterId}, type={raw.BattleType}, boss={isStoryBoss}), seq={raw.RawSequenceId}({sequence}), ep={(raw.IsEpisodeAigis ? "Aigis" : "Base")}, field={raw.FieldMajor}_{raw.FieldMinor}, dng={raw.IsDungeonActive}(F{effectiveFloor}), op={raw.FieldOperatorState}, lv={_cachedLevel}, yen={_cachedYen}");
+                }
+
                 _lastPolledSequence = sequence;
                 _wasInBattle = true;
-                if (raw.FieldMajor > 0)
+                if (raw.FieldMajor >= 0)
                 {
                     _lastFieldMajor = raw.FieldMajor;
                     _lastFieldMinor = raw.FieldMinor;
                 }
-                if (raw.DungeonFloorNo > 0)
-                    _lastDungeonFloor = raw.DungeonFloorNo;
+                if (effectiveFloor > 0)
+                    _lastDungeonFloor = effectiveFloor;
 
                 _lastStableState = battleState;
                 if (enteredBattle)
@@ -676,9 +693,10 @@ public sealed class P3RStateReader : IDisposable
             }
 
             // Resolve standard Field, Dungeon (Tartarus / Abyss of Time), Velvet Room, or Shop.
+            int currentFloor = ResolveEffectiveFloor(raw.FieldMajor, raw.FieldMinor, raw.DungeonFloorNo);
             var fieldInfo = ResolveFieldInfo(
                 raw.FieldMajor, raw.FieldMinor, sequence,
-                raw.IsDungeonActive, raw.DungeonFloorNo, raw.IsEpisodeAigis,
+                raw.IsDungeonActive, currentFloor, raw.IsEpisodeAigis,
                 isStoryBoss: false, isEndgameDate, _lastFieldContext, timeOfDay, dayOfWeek);
 
             if (raw.FieldMajor > 0 || raw.IsDungeonActive)
@@ -695,7 +713,7 @@ public sealed class P3RStateReader : IDisposable
                                     ? LastFieldContext.Dormitory
                                     : LastFieldContext.Overworld;
 
-                UpdateDungeonSnapshotFromResolved(raw.FieldMajor, raw.FieldMinor, fieldInfo, raw.DungeonFloorNo);
+                UpdateDungeonSnapshotFromResolved(raw.FieldMajor, raw.FieldMinor, fieldInfo, currentFloor);
             }
 
             bool isDarkContext = fieldInfo.IsInTartarus || fieldInfo.IsInAbyssOfTime || fieldInfo.IsInFullMoonOperation ||
@@ -723,7 +741,7 @@ public sealed class P3RStateReader : IDisposable
                 LocationName = fieldInfo.LocationName,
                 BlockName = fieldInfo.BlockName,
                 FloorName = fieldInfo.FloorName,
-                DungeonFloor = raw.DungeonFloorNo,
+                DungeonFloor = currentFloor,
                 IsVelvetRoom = fieldInfo.Activity == P3RActivityKind.VelvetRoom,
                 IsInTartarus = fieldInfo.IsInTartarus,
                 IsInAbyssOfTime = fieldInfo.IsInAbyssOfTime,
@@ -738,19 +756,19 @@ public sealed class P3RStateReader : IDisposable
                 Yen = _cachedYen
             };
 
-            if (seqChanged || fieldChanged || raw.DungeonFloorNo != _lastDungeonFloor ||
+            if (seqChanged || fieldChanged || currentFloor != _lastDungeonFloor ||
                 _cachedLevel != _lastStableState.PlayerLevel || _cachedYen != _lastStableState.Yen)
             {
-                LogDebug($"Raw state -> seq={raw.RawSequenceId}({sequence}), ep={(raw.IsEpisodeAigis ? "Aigis" : "Base")}, field={raw.FieldMajor}_{raw.FieldMinor}, dng={raw.IsDungeonActive}(F{raw.DungeonFloorNo}), date={month}/{day}, time={timeOfDay}, moon={moonPhase}, lv={_cachedLevel}, yen={_cachedYen}");
+                LogDebug($"Raw state -> seq={raw.RawSequenceId}({sequence}), ep={(raw.IsEpisodeAigis ? "Aigis" : "Base")}, field={raw.FieldMajor}_{raw.FieldMinor}, dng={raw.IsDungeonActive}(F{currentFloor}), op={raw.FieldOperatorState}, date={month}/{day}, time={timeOfDay}, moon={moonPhase}, lv={_cachedLevel}, yen={_cachedYen}");
             }
 
             _lastPolledSequence = sequence;
-            if (raw.FieldMajor > 0)
+            if (raw.FieldMajor >= 0)
             {
                 _lastFieldMajor = raw.FieldMajor;
                 _lastFieldMinor = raw.FieldMinor;
             }
-            _lastDungeonFloor = raw.DungeonFloorNo;
+            _lastDungeonFloor = currentFloor;
             _lastStableState = snapshot;
 
             if (exitedBattle)
@@ -1003,7 +1021,7 @@ public sealed class P3RStateReader : IDisposable
         if (rawTime is >= 1 and <= 9)
             return (P3RTimeOfDay)rawTime;
 
-        if (!isEpisodeAigis && (isDungeonActive || fieldMajor is (>= 201 and <= 207) or (>= 301 and <= 309)))
+        if (!isEpisodeAigis && (isDungeonActive || fieldMajor is (>= 201 and <= 207) or 299 or (>= 301 and <= 309)))
             return P3RTimeOfDay.DarkHour;
 
         return P3RTimeOfDay.Unknown;
@@ -1025,7 +1043,19 @@ public sealed class P3RStateReader : IDisposable
     internal static bool IsColosseumEncounter(int encounterId) => encounterId is >= 1202 and <= 1204;
 
     internal static bool IsDungeonFieldMajor(int major) =>
-        major is (>= 201 and <= 207) or (>= 301 and <= 309) or (>= 402 and <= 499);
+        major is (>= 201 and <= 207) or 299 or (>= 301 and <= 309) or (>= 402 and <= 499);
+
+    internal static int ResolveEffectiveFloor(int fieldMajor, int fieldMinor, int dungeonFloorNo)
+    {
+        if (dungeonFloorNo > 0)
+            return dungeonFloorNo;
+
+        // Procedural Tartarus (299_XX) and Abyss of Time (499_XX) floors encode the floor number in FieldMinor.
+        if (fieldMajor is 299 or 499 && fieldMinor is > 0 and <= 300)
+            return fieldMinor;
+
+        return 0;
+    }
 
     internal static string ResolveTransitionLabel(
         P3RSequenceType sequence,
@@ -1137,11 +1167,12 @@ public sealed class P3RStateReader : IDisposable
                 string.Empty, string.Empty, false, false, false, isEndgameDate, "paulownia_mall");
         }
 
-        // Episode Aigis - Abyss of Time Doors (402..409 or active dungeon floor in Astrea).
-        if ((isEpisodeAigis && isDungeonActive && dungeonFloorNo > 0) ||
+        // Episode Aigis - Abyss of Time Doors (402..409, procedural 499_XX, or active dungeon floor in Astrea).
+        int effectiveFloor = ResolveEffectiveFloor(major, minor, dungeonFloorNo);
+        if ((isEpisodeAigis && isDungeonActive && effectiveFloor > 0) ||
             major is >= 402 and <= 499)
         {
-            var (doorName, floorLabel, doorSpoiler) = ResolveAbyssOfTimeArea(major, minor, dungeonFloorNo);
+            var (doorName, floorLabel, doorSpoiler) = ResolveAbyssOfTimeArea(major, minor, effectiveFloor);
             string fullBlock = string.Equals(doorName, "Abyss of Time", StringComparison.OrdinalIgnoreCase)
                 ? "Abyss of Time"
                 : string.Equals(doorName, "Colosseo Purgatorio", StringComparison.OrdinalIgnoreCase)
@@ -1175,11 +1206,11 @@ public sealed class P3RStateReader : IDisposable
                 LargeImageKey: "desert_of_doors");
         }
 
-        // Base Game - Tartarus Entrance, Gates, Blocks (201..207) & active Tartarus floors (2..264).
-        if ((!isEpisodeAigis && isDungeonActive && dungeonFloorNo > 0) ||
-            major is >= 201 and <= 207)
+        // Base Game - Tartarus Entrance, Gates, Blocks (201..207), procedural floors (299_XX), & active Tartarus floors (2..264).
+        if ((!isEpisodeAigis && isDungeonActive && effectiveFloor > 0) ||
+            major is (>= 201 and <= 207) or 299)
         {
-            var (blockName, floorLabel, blockSpoiler, imageKey) = ResolveTartarusArea(major, minor, dungeonFloorNo);
+            var (blockName, floorLabel, blockSpoiler, imageKey) = ResolveTartarusArea(major, minor, effectiveFloor);
             return new ResolvedFieldInfo(
                 P3RActivityKind.Tartarus,
                 blockName,
@@ -1478,14 +1509,12 @@ public sealed class P3RStateReader : IDisposable
         private readonly nint _processHandle;
         private readonly ILogger _logger;
         private readonly Func<bool> _isDebugEnabled;
-        private readonly Func<bool> _shouldReadMoonPhase;
-        private readonly Func<bool> _shouldReadLevel;
-        private readonly Func<bool> _shouldReadYen;
 
         // Resolved globals (addresses in P3R.exe static data).
         private nint _gEnginePtrAddr;
         private nint _gSequencePtrAddr;
         private nint _gDungeonObjPtrAddr;
+        private nint _gBtlManagerPtrAddr;
         private nint _gBattleActorPtrAddr;
         private nint _gMoviePlayerPtrAddr;
         private nint _gFldSubStaticClassPtrAddr;
@@ -1507,6 +1536,8 @@ public sealed class P3RStateReader : IDisposable
         private int _calendarInstanceOffset = 0x30070;
         private int _cldCommonDataOffset = 0x30078;
         private int _dungeonFloorOffset = 0x30C;
+        private int _btlMgrControlOffset = 0x278;
+        private int _btlMgrStateOffset = 0x2C0;
         private int _movieActiveOffset = 0x298;
 
         private nint _cachedFldSubPtr;
@@ -1517,18 +1548,12 @@ public sealed class P3RStateReader : IDisposable
             IStartupScanner? startupScanner,
             ISharedScans? sharedScans,
             ILogger logger,
-            Func<bool> isDebugEnabled,
-            Func<bool> shouldReadMoonPhase,
-            Func<bool> shouldReadLevel,
-            Func<bool> shouldReadYen)
+            Func<bool> isDebugEnabled)
         {
             _baseAddress = baseAddress;
             _processHandle = GetCurrentProcess();
             _logger = logger;
             _isDebugEnabled = isDebugEnabled;
-            _shouldReadMoonPhase = shouldReadMoonPhase;
-            _shouldReadLevel = shouldReadLevel;
-            _shouldReadYen = shouldReadYen;
 
             if (_baseAddress == 0)
             {
@@ -1543,6 +1568,7 @@ public sealed class P3RStateReader : IDisposable
             RegisterScan(startupScanner, sharedScans, Signatures.GlobalWorkCleanupScanId, Signatures.GlobalWorkCleanupPattern, OnGlobalWorkCleanupFound);
             RegisterScan(startupScanner, sharedScans, Signatures.SequenceIsActiveScanId, Signatures.SequenceIsActivePattern, OnSequenceIsActiveFound);
             RegisterScan(startupScanner, sharedScans, Signatures.DungeonFloorScanId, Signatures.DungeonFloorPattern, OnDungeonFloorFound);
+            RegisterScan(startupScanner, sharedScans, Signatures.BtlManagerScanId, Signatures.BtlManagerPattern, OnBtlManagerFound);
             RegisterScan(startupScanner, sharedScans, Signatures.BattleActorScanId, Signatures.BattleActorPattern, OnBattleActorFound);
             RegisterScan(startupScanner, sharedScans, Signatures.MovieSyncScanId, Signatures.MovieSyncPattern, OnMovieSyncFound);
             RegisterScan(startupScanner, sharedScans, Signatures.FieldMinorScanId, Signatures.FieldMinorPattern, OnFieldMinorFound);
@@ -1682,6 +1708,27 @@ public sealed class P3RStateReader : IDisposable
             LogDebug($"Resolved g_DungeonObj=0x{_gDungeonObjPtrAddr:X}, FloorOff=0x{_dungeonFloorOffset:X}, GUObjPtr=0x{_gUObjectArrayObjectsPtrAddr:X}, GUObjNum=0x{_gUObjectArrayNumElementsAddr:X}");
         }
 
+        private void OnBtlManagerFound(nint addr)
+        {
+            // +0: CALL IsBtlManagerLive (48 8B 05 [disp32] -> g_BtlManager**)
+            if (TryResolveCallTarget(addr, out var isLiveFn) &&
+                TryResolveRipRelative(isLiveFn, 3, 7, out var gBtlMgrAddr))
+            {
+                _gBtlManagerPtrAddr = gBtlMgrAddr;
+            }
+
+            // +17: CALL ABtlManager::IsBattleInProgress (+7: mBattleControl_ offset 0x278, +88: mState_ offset 0x2C0)
+            if (TryResolveCallTarget(addr + 17, out var isInProgressFn))
+            {
+                if (TryRead<int>(isInProgressFn + 7, out var ctrlOff) && ctrlOff is > 0x100 and < 0x1000)
+                    _btlMgrControlOffset = ctrlOff;
+                if (TryRead<int>(isInProgressFn + 88, out var stateOff) && stateOff is > 0x100 and < 0x1000)
+                    _btlMgrStateOffset = stateOff;
+            }
+
+            LogDebug($"Resolved g_BtlManager=0x{_gBtlManagerPtrAddr:X} (ctrl=0x{_btlMgrControlOffset:X}, state=0x{_btlMgrStateOffset:X})");
+        }
+
         private void OnBattleActorFound(nint addr)
         {
             if (TryResolveRipRelative(addr + 29, 3, 7, out var gBtlAddr))
@@ -1777,7 +1824,7 @@ public sealed class P3RStateReader : IDisposable
                 nint itemAddr = datesPtr + daysSinceApril1 * Signatures.CldDateItemSize;
                 if (TryRead<byte>(itemAddr, out var m)) rawMonth = m;
                 if (TryRead<byte>(itemAddr + 1, out var d)) rawDay = d;
-                if (_shouldReadMoonPhase() && TryRead<byte>(itemAddr + 2, out var moon)) rawMoonAge = moon;
+                if (TryRead<byte>(itemAddr + 2, out var moon)) rawMoonAge = moon;
             }
 
             // 5. Field Major/Minor via UFldManagerSubsystem in UGlobalWork->SubsystemCollection.
@@ -1803,34 +1850,59 @@ public sealed class P3RStateReader : IDisposable
                     dungeonFloor = flr;
             }
 
-            // 7. Active Battle object, BattleType (0=Field, 1=Event), EncounterId, and Boss flag.
+            // 7. Active Battle detection:
+            // Primary: ABtlManager (g_BtlManager) drives ALL battles (Tartarus/Abyss shadow encounters + scripted/story bosses).
+            //   mState_ == 1 (starting) or mState_ == 3 with live mBattleControl_ (fighting); ABtlManager::Tick resets mState_ to 0 on battle end.
+            // Enrichment: BtlScriptCommandEventBattle (g_BattleActor) provides BattleType (Event vs Field) and AI_CHK_BOSS for scripted/story fights.
             bool isBattleActive = false;
             int battleType = 0;
             int encounterId = 0;
             bool isBossFlag = false;
+
+            if (_gBtlManagerPtrAddr != 0 &&
+                TryRead<nint>(_gBtlManagerPtrAddr, out var btlMgr) &&
+                IsLiveUObject(btlMgr) &&
+                TryRead<int>(btlMgr + _btlMgrStateOffset, out var btlMgrState))
+            {
+                bool mgrActive = btlMgrState == 1 ||
+                    (btlMgrState == 3 &&
+                     TryRead<nint>(btlMgr + _btlMgrControlOffset, out var btlControl) &&
+                     IsLiveUObject(btlControl));
+
+                if (mgrActive)
+                {
+                    isBattleActive = true;
+                    int encountOff = _btlMgrStateOffset - Signatures.BtlMgrEncountIdDeltaFromState;
+                    if (encountOff > 0 && TryRead<int>(btlMgr + encountOff, out var mgrEncountId) && mgrEncountId > 0)
+                        encounterId = mgrEncountId;
+                }
+            }
+            else if (_gBtlManagerPtrAddr == 0 && operatorState == Signatures.FldOperatorStateBattle)
+            {
+                isBattleActive = true;
+            }
+
             if (_gBattleActorPtrAddr != 0 &&
                 TryRead<nint>(_gBattleActorPtrAddr, out var btlActor) &&
                 IsLiveUObject(btlActor))
             {
                 isBattleActive = true;
                 TryRead<int>(btlActor + Signatures.BattleActorTypeOffset, out battleType);
-                TryRead<int>(btlActor + Signatures.BattleActorEncounterIdOffset, out encounterId);
+                if (encounterId <= 0)
+                    TryRead<int>(btlActor + Signatures.BattleActorEncounterIdOffset, out encounterId);
                 isBossFlag = TryReadBattleIsBoss(btlActor);
             }
 
-            // 8. Protagonist Level (Makoto = Unit[1], Aigis = Unit[12]) and Yen.
+            // 8. Protagonist Level (Makoto = Unit[1], Aigis = Unit[12]) and Yen (always passively read so live config toggles apply at 0ms).
             int playerLevel = 0;
-            if (_shouldReadLevel())
-            {
-                int heroIndex = isEpisodeAigis ? Signatures.AstreaHeroUnitIndex : Signatures.BaseHeroUnitIndex;
-                nint levelAddr = globalWork + Signatures.UnitArrayOffset + heroIndex * Signatures.UnitStride + Signatures.UnitLevelOffset;
-                if (TryRead<short>(levelAddr, out var lvl) && lvl is >= 1 and <= 99)
-                    playerLevel = lvl;
-            }
+            int heroIndex = isEpisodeAigis ? Signatures.AstreaHeroUnitIndex : Signatures.BaseHeroUnitIndex;
+            nint levelAddr = globalWork + Signatures.UnitArrayOffset + heroIndex * Signatures.UnitStride + Signatures.UnitLevelOffset;
+            if (TryRead<short>(levelAddr, out var lvl) && lvl is >= 1 and <= 99)
+                playerLevel = lvl;
 
             int yen = 0;
             bool hasPlayerStats = false;
-            if (_shouldReadYen() && TryRead<uint>(globalWork + _moneyOffset, out var rawYen) && rawYen <= 9_999_999)
+            if (TryRead<uint>(globalWork + _moneyOffset, out var rawYen) && rawYen <= 9_999_999)
             {
                 yen = (int)rawYen;
                 hasPlayerStats = true;

@@ -98,10 +98,20 @@ public class Configurable<TParentType> : IUpdatableConfigurable
 
     private static TParentType ReadFrom(string filePath, string configName)
     {
-        var result = (File.Exists(filePath)
-            ? JsonSerializer.Deserialize<TParentType>(File.ReadAllBytes(filePath), SerializerOptions)
-            : new TParentType()) ?? new TParentType();
+        TParentType? result = null;
+        if (File.Exists(filePath))
+        {
+            try
+            {
+                result = JsonSerializer.Deserialize<TParentType>(File.ReadAllBytes(filePath), SerializerOptions);
+            }
+            catch
+            {
+                result = null;
+            }
+        }
 
+        result ??= new TParentType();
         result.Initialize(filePath, configName);
         return result;
     }

@@ -496,4 +496,44 @@ public class PresenceTests
         Assert.True(System.Text.Encoding.UTF8.GetByteCount(sanitized!) <= 128);
         Assert.EndsWith("...", sanitized);
     }
+
+    [Fact]
+    public void Config_DiscordApplicationId_DefaultsAndAutoRestoresOnFreshOrBlankJson()
+    {
+        // Fresh Config instance always carries the default Discord App ID.
+        var fresh = new Config();
+        Assert.Equal("1575973920127852705", fresh.DiscordApplicationId);
+        Assert.Equal("p3r_logo", fresh.LargeImageAssetKey);
+
+        // Blank/whitespace assignment snaps back to the built-in default; custom IDs are preserved and trimmed.
+        fresh.DiscordApplicationId = "   ";
+        Assert.Equal("1575973920127852705", fresh.DiscordApplicationId);
+        fresh.DiscordApplicationId = " 999888777666555444 ";
+        Assert.Equal("999888777666555444", fresh.DiscordApplicationId);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"p3rpc_cfg_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string missingPath = Path.Combine(tempDir, "FreshConfig.json");
+        string blankPath = Path.Combine(tempDir, "BlankConfig.json");
+        File.WriteAllText(blankPath, """{ "DiscordApplicationId": "", "LargeImageAssetKey": "  " }""");
+
+        Config? loadedMissing = null;
+        Config? loadedBlank = null;
+        try
+        {
+            loadedMissing = Template.Configuration.Configurable<Config>.FromFile(missingPath, "Default");
+            Assert.Equal("1575973920127852705", loadedMissing.DiscordApplicationId);
+            Assert.Equal("p3r_logo", loadedMissing.LargeImageAssetKey);
+
+            loadedBlank = Template.Configuration.Configurable<Config>.FromFile(blankPath, "Default");
+            Assert.Equal("1575973920127852705", loadedBlank.DiscordApplicationId);
+            Assert.Equal("p3r_logo", loadedBlank.LargeImageAssetKey);
+        }
+        finally
+        {
+            loadedMissing?.DisposeEvents();
+            loadedBlank?.DisposeEvents();
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }

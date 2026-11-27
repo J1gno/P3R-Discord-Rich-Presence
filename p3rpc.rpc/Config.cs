@@ -21,9 +21,15 @@ public enum DateDisplayStyle
 
 public class Config : Configurable<Config>
 {
+    public const string DefaultDiscordApplicationId = "1575973920127852705";
+    public const string DefaultLargeImageAssetKey = "p3r_logo";
+
     private const string CatSimple = "1. Simple Settings";
     private const string CatVisibility = "2. What to Show on Discord";
     private const string CatAdvanced = "3. Advanced (Optional)";
+
+    private string _discordApplicationId = DefaultDiscordApplicationId;
+    private string _largeImageAssetKey = DefaultLargeImageAssetKey;
 
     [Category(CatSimple)]
     [DisplayName("Enable Discord Rich Presence")]
@@ -153,15 +159,31 @@ public class Config : Configurable<Config>
 
     [Category(CatAdvanced)]
     [DisplayName("Discord Application ID")]
-    [Description("Leave as default unless you created your own Discord Developer Portal app.")]
-    [DefaultValue("1575973920127852705")]
-    public string DiscordApplicationId { get; set; } = "1575973920127852705";
+    [Description("Pre-filled with the default Persona 3 Reload Rich Presence App ID (1575973920127852705). Leave as default unless you created your own Discord Developer Portal app.")]
+    [DefaultValue(DefaultDiscordApplicationId)]
+    public string DiscordApplicationId
+    {
+        get => string.IsNullOrWhiteSpace(_discordApplicationId)
+            ? DefaultDiscordApplicationId
+            : _discordApplicationId;
+        set => _discordApplicationId = string.IsNullOrWhiteSpace(value)
+            ? DefaultDiscordApplicationId
+            : value.Trim();
+    }
 
     [Category(CatAdvanced)]
     [DisplayName("Discord Logo Asset Key")]
     [Description("Asset name uploaded in your Discord App's Art Assets. Default: 'p3r_logo'.")]
-    [DefaultValue("p3r_logo")]
-    public string LargeImageAssetKey { get; set; } = "p3r_logo";
+    [DefaultValue(DefaultLargeImageAssetKey)]
+    public string LargeImageAssetKey
+    {
+        get => string.IsNullOrWhiteSpace(_largeImageAssetKey)
+            ? DefaultLargeImageAssetKey
+            : _largeImageAssetKey;
+        set => _largeImageAssetKey = string.IsNullOrWhiteSpace(value)
+            ? DefaultLargeImageAssetKey
+            : value.Trim();
+    }
 
     [Category(CatAdvanced)]
     [DisplayName("Debug Logging")]
