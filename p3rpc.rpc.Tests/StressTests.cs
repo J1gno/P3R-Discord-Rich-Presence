@@ -158,7 +158,7 @@ public class StressTests
         Assert.Equal("Navigating the Abyss of Time",
             P3RStateReader.ResolveTransitionLabel(P3RSequenceType.AstreaProgress, 0, P3RStateReader.LastFieldContext.AbyssOfTime, true));
         Assert.Equal("Ascending Tartarus",
-            P3RStateReader.ResolveTransitionLabel(P3RSequenceType.Dungeon, 0, P3RStateReader.LastFieldContext.Tartarus, false));
+            P3RStateReader.ResolveTransitionLabel(P3RSequenceType.Field, 0, P3RStateReader.LastFieldContext.Tartarus, false));
 
         Assert.Equal("In a Tartarus Scene",
             P3RStateReader.ResolveEventLabel(P3RTimeOfDay.DarkHour, DayOfWeek.Wednesday, P3RStateReader.LastFieldContext.Tartarus, false));

@@ -15,7 +15,7 @@ public class StateReaderFlowTests
     {
         var harness = new FakeP3RHarness
         {
-            RawSequenceId = (int)P3RSequenceType.Dungeon,
+            RawSequenceId = (int)P3RSequenceType.Field,
             DaysSinceApril1 = 75, // June 15, 2009 (Mon)
             RawMonth = 6,
             RawDay = 15,
@@ -64,7 +64,7 @@ public class StateReaderFlowTests
         harness.IsBattleActive = false;
         harness.IsBossFlag = false;
         harness.IsDungeonActive = false;
-        harness.RawSequenceId = (int)P3RSequenceType.Dungeon;
+        harness.RawSequenceId = (int)P3RSequenceType.Field;
         harness.Yen = 24900;
         var postUnload = reader.ReadState();
         var postPresence = Mod.BuildPresence(postUnload, config, SessionStart, null);
@@ -100,7 +100,7 @@ public class StateReaderFlowTests
         Assert.Equal("Lv. 35 | ¥42,000", hubPresence.State);
 
         // 2. Entering Abyss of Time: Malebolge B5F (non-spoiler).
-        harness.RawSequenceId = (int)P3RSequenceType.Dungeon;
+        harness.RawSequenceId = (int)P3RSequenceType.Field;
         harness.FieldMajor = 402;
         harness.IsDungeonActive = true;
         harness.DungeonFloorNo = 5;
@@ -131,7 +131,7 @@ public class StateReaderFlowTests
     {
         var harness = new FakeP3RHarness
         {
-            RawSequenceId = (int)P3RSequenceType.Dungeon,
+            RawSequenceId = (int)P3RSequenceType.Field,
             DaysSinceApril1 = 75, // June 15
             RawMonth = 6,
             RawDay = 15,
@@ -348,6 +348,99 @@ public class StateReaderFlowTests
             reader.ReadState();
 
         Assert.Equal(afterEnter, logCount);
+    }
+
+    [Fact]
+    public void Seq11DayTransition_TimeRollover_SocialLinkWipe_AndLunchtimeVsEveningEvents_BehaveAccurately()
+    {
+        var harness = new FakeP3RHarness
+        {
+            RawSequenceId = (int)P3RSequenceType.Field,
+            DaysSinceApril1 = 77,
+            RawMonth = 6,
+            RawDay = 17,
+            RawTimeOfDay = (int)P3RTimeOfDay.DarkHour,
+            FieldMajor = 299,
+            FieldMinor = 68,
+            IsDungeonActive = true,
+            DungeonFloorNo = 68,
+            PlayerLevel = 99,
+            Yen = 50000
+        };
+
+        using var reader = harness.CreateReader(readYen: true);
+        var config = new Config { HideSpoilers = false, ShowYen = true };
+
+        var tartarus = reader.ReadState();
+        Assert.Equal("Tartarus: Arqa - Floor 68F", Mod.BuildPresence(tartarus, config, SessionStart, null).Details);
+
+        harness.DaysSinceApril1 = 78;
+        harness.RawMonth = 6;
+        harness.RawDay = 18;
+        harness.RawTimeOfDay = (int)P3RTimeOfDay.EarlyMorning;
+        harness.FieldMajor = 0;
+        harness.FieldMinor = 0;
+        harness.IsDungeonActive = false;
+        harness.DungeonFloorNo = 0;
+        harness.RawSequenceId = (int)P3RSequenceType.DayTransition;
+
+        var morningTransition = reader.ReadState();
+        Assert.False(morningTransition.IsInTartarus);
+        Assert.Equal("Heading to School", Mod.BuildPresence(morningTransition, config, SessionStart, null).Details);
+
+        harness.RawSequenceId = (int)P3RSequenceType.Field;
+        harness.FieldMajor = 102;
+        harness.FieldMinor = 102;
+        harness.RawTimeOfDay = (int)P3RTimeOfDay.Noon;
+        reader.ReadState();
+
+        harness.RawSequenceId = (int)P3RSequenceType.Event;
+        var lunchEvent = reader.ReadState();
+        Assert.Equal("On Lunch Break", Mod.BuildPresence(lunchEvent, config, SessionStart, null).Details);
+
+        harness.RawTimeOfDay = (int)P3RTimeOfDay.PM;
+        var afternoonEvent = reader.ReadState();
+        Assert.Equal("In a Story Scene", Mod.BuildPresence(afternoonEvent, config, SessionStart, null).Details);
+
+        harness.RawTimeOfDay = (int)P3RTimeOfDay.AfterSchool;
+        harness.RawSequenceId = (int)P3RSequenceType.SocialLinkEvent;
+        var slAfterSchool = reader.ReadState();
+        Assert.Equal("In a Story Scene", Mod.BuildPresence(slAfterSchool, config, SessionStart, null).Details);
+
+        var slSteady = reader.ReadState();
+        Assert.Equal("Spending Time with a Social Link", Mod.BuildPresence(slSteady, config, SessionStart, null).Details);
+
+        harness.RawTimeOfDay = (int)P3RTimeOfDay.Evening;
+        var slAfterTimeChange = reader.ReadState();
+        Assert.Equal("Catching Up at Iwatodai Dorm", Mod.BuildPresence(slAfterTimeChange, config, SessionStart, null).Details);
+    }
+
+    [Fact]
+    public void PresencePushScheduler_DebouncesCoalescesRateLimitsAndSupportsImmediateYenRefresh()
+    {
+        var scheduler = new PresencePushScheduler();
+        var p1 = new DiscordRPC.RichPresence { Details = "Floor 124F" };
+        var p2 = new DiscordRPC.RichPresence { Details = "Floor 125F" };
+        var p3 = new DiscordRPC.RichPresence { Details = "Floor 126F" };
+        var pYen = new DiscordRPC.RichPresence { Details = "Floor 126F", State = "¥60,000" };
+
+        scheduler.Offer("f124", p1, 0);
+        Assert.False(scheduler.TryTakeDue(200, out _, out _));
+
+        scheduler.Offer("f125", p2, 250);
+        Assert.False(scheduler.TryTakeDue(500, out _, out _));
+
+        scheduler.Offer("f126", p3, 550);
+        Assert.True(scheduler.TryTakeDue(1000, out var sent1, out _));
+        Assert.Equal("Floor 126F", sent1!.Details);
+
+        scheduler.Offer("f126_yen", pYen, 1100, immediate: true);
+        Assert.False(scheduler.TryTakeDue(1500, out _, out _));
+        Assert.True(scheduler.TryTakeDue(2500, out var sent2, out _));
+        Assert.Equal("¥60,000", sent2!.State);
+
+        scheduler.Offer("f126_yen", pYen, 2600);
+        Assert.False(scheduler.TryTakeDue(5000, out _, out _));
     }
 
     public class CountingLoggerProxy : DispatchProxy

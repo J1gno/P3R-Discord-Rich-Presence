@@ -15,9 +15,11 @@ namespace p3rpc.rpc;
 
 public sealed class Mod : ModBase
 {
-    private const int MinIntervalSeconds = 1;
-    private const int MaxIntervalSeconds = 60;
-    private const int ReconnectDelaySeconds = 30;
+    private const int PollIntervalMs = 300;
+    private const int FirstPollDelayMs = 1000;
+    private const int InitialReconnectDelaySeconds = 5;
+    private const int MaxReconnectDelaySeconds = 30;
+    private const long KeepAliveIntervalMs = 15_000;
     private const int DiscordMaxUtf8Bytes = 128;
 
     private const string HiddenLocationText = "Exploring Tatsumi Port Island";
@@ -32,6 +34,7 @@ public sealed class Mod : ModBase
     private readonly ILogger _logger;
     private readonly IModConfig _modConfig;
     private readonly P3RStateReader _stateReader;
+    private readonly PresencePushScheduler _pushScheduler = new();
 
     private readonly object _syncLock = new();
     private Config _configuration;
@@ -42,12 +45,16 @@ public sealed class Mod : ModBase
     private DateTime? _battleStartUtc;
     private int _lastBattleId;
     private int _pollInFlight;
+    private int _reconnectAttempts;
     private DateTime _nextReconnectAttemptUtc = DateTime.MinValue;
-    private string _lastPresenceFingerprint = string.Empty;
-    private P3RGameState? _lastRenderedState;
-    private Config? _lastRenderedConfig;
+    private long _lastIpcTouchMs;
+    private P3RGameState? _lastBuiltState;
+    private Config? _lastBuiltConfig;
     private bool _isSuspended;
-    private bool _isDisposed;
+    private volatile bool _isDisposed;
+    private volatile bool _resyncRequested;
+    private volatile bool _reconnectRequested;
+    private volatile bool _discordConnected;
 
     public Mod(ModContext context)
     {
@@ -67,30 +74,15 @@ public sealed class Mod : ModBase
             _logger,
             () => _configuration.DebugLogging);
 
-        _stateReader.SequenceTransitionDetected += OnSequenceTransitionDetected;
-
         lock (_syncLock)
         {
             if (_configuration.EnableRpc)
                 EnsureDiscordClientLocked(forceRecreate: true);
 
-            // Delay the first tick so StartupScanner and SharedScans finish resolving P3R.exe globals.
-            int intervalMs = GetPollingIntervalMs(_configuration);
-            _pollTimer = new Timer(OnPollTick, null, intervalMs, intervalMs);
+            _pollTimer = new Timer(OnPollTick, null, FirstPollDelayMs, PollIntervalMs);
         }
 
         _logger.WriteLine($"[{_modConfig.ModId}] Initialized Persona 3 Reload Rich Presence.");
-    }
-
-    private void OnSequenceTransitionDetected(P3RSequenceType sequence)
-    {
-        lock (_syncLock)
-        {
-            if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
-                return;
-
-            _pollTimer?.Change(300, GetPollingIntervalMs(_configuration));
-        }
     }
 
     public override void ConfigurationUpdated(Config configuration)
@@ -100,53 +92,31 @@ public sealed class Mod : ModBase
             if (_isDisposed)
                 return;
 
-            var previous = _configuration;
             _configuration = configuration;
-            _logger.WriteLine($"[{_modConfig.ModId}] Configuration updated — applying live.");
+            _logger.WriteLine($"[{_modConfig.ModId}] Configuration updated - applying live.");
 
             if (!_configuration.EnableRpc)
             {
                 TeardownDiscordClientLocked();
-                _lastPresenceFingerprint = string.Empty;
                 return;
             }
 
-            bool appIdChanged = !string.Equals(
-                _activeAppId,
-                _configuration.DiscordApplicationId?.Trim(),
-                StringComparison.Ordinal);
-
-            if (_discordClient == null || appIdChanged)
+            if (_discordClient == null || !string.Equals(_activeAppId, _configuration.DiscordApplicationId, StringComparison.Ordinal))
             {
+                _reconnectAttempts = 0;
                 _nextReconnectAttemptUtc = DateTime.MinValue;
                 EnsureDiscordClientLocked(forceRecreate: true);
             }
 
-            int newIntervalMs = GetPollingIntervalMs(_configuration);
-            bool reEnabled = !previous.EnableRpc && _configuration.EnableRpc;
-            if ((reEnabled || GetPollingIntervalMs(previous) != newIntervalMs) && !_isSuspended)
-                _pollTimer?.Change(newIntervalMs, newIntervalMs);
-
-            _lastPresenceFingerprint = string.Empty;
-            var cachedState = _lastRenderedState;
-            _lastRenderedState = null;
-            _lastRenderedConfig = null;
             _stateReader.InvalidateCache();
-
-            if (!_isSuspended && cachedState != null)
-            {
-                ApplyPresenceLocked(cachedState);
-                if (!cachedState.HasPlayerStats)
-                    _pollTimer?.Change(0, newIntervalMs);
-            }
-            else if (!_isSuspended)
-            {
-                _pollTimer?.Change(0, newIntervalMs);
-            }
+            if (!_isSuspended)
+                _pollTimer?.Change(0, PollIntervalMs);
         }
     }
 
-    private void OnPollTick(object? state)
+    private bool CanRunLocked() => !_isDisposed && !_isSuspended && _configuration.EnableRpc;
+
+    private void OnPollTick(object? _)
     {
         if (Interlocked.CompareExchange(ref _pollInFlight, 1, 0) != 0)
             return;
@@ -155,37 +125,129 @@ public sealed class Mod : ModBase
         {
             lock (_syncLock)
             {
-                if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
+                if (!CanRunLocked())
                     return;
 
-                if (_discordClient == null || _discordClient.IsDisposed)
+                if (_reconnectRequested)
                 {
-                    if (DateTime.UtcNow < _nextReconnectAttemptUtc)
-                        return;
+                    _reconnectRequested = false;
+                    TeardownDiscordClientLocked();
+                }
 
-                    if (!EnsureDiscordClientLocked(forceRecreate: false))
-                        return;
+                if ((_discordClient == null || _discordClient.IsDisposed) &&
+                    (DateTime.UtcNow < _nextReconnectAttemptUtc || !EnsureDiscordClientLocked(forceRecreate: false)))
+                {
+                    return;
                 }
             }
 
             var gameState = _stateReader.ReadState();
+            long nowMs = Environment.TickCount64;
 
             lock (_syncLock)
             {
-                if (_isDisposed || _isSuspended || !_configuration.EnableRpc)
-                    return;
-
-                ApplyPresenceLocked(gameState);
+                if (CanRunLocked())
+                    ProcessStateLocked(gameState, nowMs);
             }
         }
         catch (Exception ex)
         {
-            LogDebug($"Error during RPC poll tick: {ex.Message}");
+            _logger.WriteLine($"[{_modConfig.ModId}] Poll tick error (recovering): {ex.Message}", Color.Orange);
         }
         finally
         {
             Interlocked.Exchange(ref _pollInFlight, 0);
         }
+    }
+
+    private void ProcessStateLocked(P3RGameState gameState, long nowMs)
+    {
+        UpdateBattleClockLocked(gameState);
+
+        if (_resyncRequested)
+        {
+            _resyncRequested = false;
+            _pushScheduler.Reset();
+            _lastBuiltState = null;
+        }
+
+        bool configChanged = !ReferenceEquals(_configuration, _lastBuiltConfig);
+        bool yenChanged = _lastBuiltState != null && gameState.Yen != _lastBuiltState.Yen;
+        bool stateChanged = gameState != _lastBuiltState || yenChanged || configChanged;
+
+        if (stateChanged)
+        {
+            var presence = BuildPresence(gameState, _configuration, _sessionStartUtc, _battleStartUtc);
+            bool immediate = configChanged ||
+                (yenChanged && _configuration.ShowYen && _configuration.DisplayStyle != PresenceDisplayStyle.Minimal);
+            _pushScheduler.Offer(ComputeFingerprint(presence), presence, nowMs, immediate);
+            _lastBuiltState = gameState;
+            _lastBuiltConfig = _configuration;
+        }
+
+        if (_discordClient is not { IsDisposed: false } client)
+            return;
+
+        if (_pushScheduler.TryTakeDue(nowMs, out var due, out long waitedMs))
+        {
+            try
+            {
+                client.SetPresence(due);
+                _lastIpcTouchMs = nowMs;
+                LogDebug($"Updated presence (+{waitedMs}ms) -> Details='{due.Details}', State='{due.State}', Large='{due.Assets?.LargeImageKey}'");
+            }
+            catch (Exception ex)
+            {
+                _logger.WriteLine($"[{_modConfig.ModId}] Failed to push presence; scheduling reconnect: {ex.Message}", Color.Orange);
+                _reconnectRequested = true;
+                ScheduleReconnectBackoffLocked();
+            }
+        }
+        else if (_discordConnected && nowMs - _lastIpcTouchMs >= KeepAliveIntervalMs)
+        {
+            try
+            {
+                client.Invoke();
+                _lastIpcTouchMs = nowMs;
+            }
+            catch (Exception ex)
+            {
+                _logger.WriteLine($"[{_modConfig.ModId}] Discord keep-alive failed; scheduling reconnect: {ex.Message}", Color.Orange);
+                _reconnectRequested = true;
+                ScheduleReconnectBackoffLocked();
+            }
+        }
+    }
+
+    private void UpdateBattleClockLocked(P3RGameState gameState)
+    {
+        if (gameState.IsInBattle && _configuration.ShowBattleStatus)
+        {
+            if (_battleStartUtc == null || (gameState.BattleId != 0 && gameState.BattleId != _lastBattleId))
+            {
+                _battleStartUtc = DateTime.UtcNow;
+                _lastBattleId = gameState.BattleId;
+            }
+        }
+        else
+        {
+            _battleStartUtc = null;
+            _lastBattleId = 0;
+        }
+    }
+
+    private void ForgetPushedPresenceLocked()
+    {
+        _pushScheduler.Reset();
+        _lastBuiltState = null;
+        _lastBuiltConfig = null;
+    }
+
+    private void ScheduleReconnectBackoffLocked()
+    {
+        int delaySeconds = Math.Min(InitialReconnectDelaySeconds << Math.Min(_reconnectAttempts, 3), MaxReconnectDelaySeconds);
+        _reconnectAttempts = Math.Min(_reconnectAttempts + 1, 4);
+        _nextReconnectAttemptUtc = DateTime.UtcNow.AddSeconds(delaySeconds);
     }
 
     private bool EnsureDiscordClientLocked(bool forceRecreate)
@@ -196,42 +258,67 @@ public sealed class Mod : ModBase
         if (_discordClient != null && !_discordClient.IsDisposed)
             return true;
 
-        var appId = string.IsNullOrWhiteSpace(_configuration.DiscordApplicationId)
-            ? Config.DefaultDiscordApplicationId
-            : _configuration.DiscordApplicationId.Trim();
+        string appId = _configuration.DiscordApplicationId;
+        string modId = _modConfig.ModId;
 
         try
         {
             var client = new DiscordRpcClient(appId)
             {
-                Logger = new ReloadedDiscordLogger(_logger, _modConfig.ModId, () => _configuration.DebugLogging)
+                Logger = new ReloadedDiscordLogger(_logger, modId, () => _configuration.DebugLogging)
             };
 
             client.OnReady += (_, args) =>
-                _logger.WriteLine($"[{_modConfig.ModId}] Connected to Discord as {args.User.Username}.");
+            {
+                if (client.IsDisposed)
+                    return;
+                _discordConnected = true;
+                _resyncRequested = true;
+                _reconnectAttempts = 0;
+                _logger.WriteLine($"[{modId}] Connected to Discord as {args.User.Username}.");
+            };
+            client.OnClose += (_, args) =>
+            {
+                if (client.IsDisposed)
+                    return;
+                if (_discordConnected)
+                {
+                    _discordConnected = false;
+                    _logger.WriteLine($"[{modId}] Discord closed the connection ({args.Reason}); reconnecting.", Color.Orange);
+                }
+                _reconnectRequested = true;
+            };
             client.OnConnectionFailed += (_, args) =>
-                LogDebug($"Discord IPC pipe {args.FailedPipe} unavailable; will keep retrying.");
+            {
+                if (client.IsDisposed)
+                    return;
+                if (_discordConnected)
+                {
+                    _discordConnected = false;
+                    _logger.WriteLine($"[{modId}] Lost Discord IPC (pipe {args.FailedPipe}); reconnecting.", Color.Orange);
+                    _reconnectRequested = true;
+                }
+            };
             client.OnError += (_, args) =>
-                _logger.WriteLine($"[{_modConfig.ModId}] Discord RPC error ({args.Code}): {args.Message}", Color.Orange);
+                _logger.WriteLine($"[{modId}] Discord RPC error ({args.Code}): {args.Message}", Color.Orange);
 
             if (!client.Initialize())
             {
                 client.Dispose();
-                _nextReconnectAttemptUtc = DateTime.UtcNow.AddSeconds(ReconnectDelaySeconds);
+                ScheduleReconnectBackoffLocked();
                 return false;
             }
 
             _discordClient = client;
             _activeAppId = appId;
-            _lastPresenceFingerprint = string.Empty;
-            _lastRenderedState = null;
-            _lastRenderedConfig = null;
+            _lastIpcTouchMs = Environment.TickCount64;
+            ForgetPushedPresenceLocked();
             return true;
         }
         catch (Exception ex)
         {
-            _logger.WriteLine($"[{_modConfig.ModId}] Failed to initialize Discord IPC: {ex.Message}", Color.Red);
-            _nextReconnectAttemptUtc = DateTime.UtcNow.AddSeconds(ReconnectDelaySeconds);
+            _logger.WriteLine($"[{modId}] Failed to initialize Discord IPC: {ex.Message}", Color.Red);
+            ScheduleReconnectBackoffLocked();
             return false;
         }
     }
@@ -257,47 +344,9 @@ public sealed class Mod : ModBase
         {
             _discordClient = null;
             _activeAppId = string.Empty;
+            _discordConnected = false;
+            ForgetPushedPresenceLocked();
         }
-    }
-
-    private void ApplyPresenceLocked(P3RGameState gameState)
-    {
-        if (_discordClient == null || _discordClient.IsDisposed)
-            return;
-
-        if (gameState.IsInBattle && _configuration.ShowBattleStatus)
-        {
-            if (_battleStartUtc == null || (gameState.BattleId != 0 && gameState.BattleId != _lastBattleId))
-            {
-                _battleStartUtc = DateTime.UtcNow;
-                _lastBattleId = gameState.BattleId;
-            }
-        }
-        else
-        {
-            _battleStartUtc = null;
-            _lastBattleId = 0;
-        }
-
-        if (!string.IsNullOrEmpty(_lastPresenceFingerprint) &&
-            ReferenceEquals(_configuration, _lastRenderedConfig) &&
-            gameState == _lastRenderedState)
-        {
-            return;
-        }
-
-        var presence = BuildPresence(gameState, _configuration, _sessionStartUtc, _battleStartUtc);
-        var fingerprint = ComputeFingerprint(presence);
-
-        _lastRenderedState = gameState;
-        _lastRenderedConfig = _configuration;
-
-        if (fingerprint == _lastPresenceFingerprint)
-            return;
-
-        _discordClient.SetPresence(presence);
-        _lastPresenceFingerprint = fingerprint;
-        LogDebug($"Updated presence -> Details='{presence.Details}', State='{presence.State}', Large='{presence.Assets?.LargeImageKey}'");
     }
 
     internal static RichPresence BuildPresence(
@@ -663,9 +712,6 @@ public sealed class Mod : ModBase
     private static string ComputeFingerprint(RichPresence p) =>
         $"{p.Details}\u001f{p.State}\u001f{p.Assets?.LargeImageKey}\u001f{p.Assets?.LargeImageText}\u001f{p.Timestamps?.StartUnixMilliseconds}";
 
-    private static int GetPollingIntervalMs(Config config) =>
-        Math.Clamp(config.UpdateIntervalSeconds, MinIntervalSeconds, MaxIntervalSeconds) * 1000;
-
     private void LogDebug(string message)
     {
         if (_configuration.DebugLogging)
@@ -682,8 +728,10 @@ public sealed class Mod : ModBase
             _isSuspended = true;
             _pollTimer?.Change(Timeout.Infinite, Timeout.Infinite);
             if (_discordClient != null && !_discordClient.IsDisposed)
-                _discordClient.ClearPresence();
-            _lastPresenceFingerprint = string.Empty;
+            {
+                try { _discordClient.ClearPresence(); } catch { }
+            }
+            ForgetPushedPresenceLocked();
         }
         _logger.WriteLine($"[{_modConfig.ModId}] Suspended.");
     }
@@ -694,11 +742,9 @@ public sealed class Mod : ModBase
         {
             _isSuspended = false;
             _sessionStartUtc = DateTime.UtcNow;
-            _lastPresenceFingerprint = string.Empty;
-            _lastRenderedState = null;
-            _lastRenderedConfig = null;
+            ForgetPushedPresenceLocked();
             if (_configuration.EnableRpc)
-                _pollTimer?.Change(0, GetPollingIntervalMs(_configuration));
+                _pollTimer?.Change(0, PollIntervalMs);
         }
         _logger.WriteLine($"[{_modConfig.ModId}] Resumed.");
     }
@@ -713,7 +759,6 @@ public sealed class Mod : ModBase
                 return;
 
             _isDisposed = true;
-            _stateReader.SequenceTransitionDetected -= OnSequenceTransitionDetected;
             _pollTimer?.Dispose();
             _pollTimer = null;
             TeardownDiscordClientLocked();

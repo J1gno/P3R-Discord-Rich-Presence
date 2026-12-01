@@ -50,7 +50,7 @@ public enum P3RSequenceType
     VelvetRoom = 8,
     Boot = 9,
     Title = 10,
-    Dungeon = 11,
+    DayTransition = 11,
     AntiqueShop = 12,
     AstreaTitle = 13,
     AstreaProgress = 14
@@ -224,6 +224,12 @@ public sealed class P3RStateReader : IDisposable
         public const string FieldMinorPattern =
             "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 85 C0 74 16 8B 50 58 48 8B CB E8 ?? ?? ?? ?? B8 01 00 00 00 48 83 C4 20 5B C3 33 D2";
 
+        public const string FNameCtorWideScanId = "FName_Ctor_Wide";
+        public const string FNameCtorWidePattern =
+            "48 89 5C 24 ?? 57 48 83 EC ?? 48 8B D9 48 89 54 24 ?? 33 C9 41 8B F8 4C 8B DA 44 8B D1 4C 8B CA 48 85 D2 74 ?? 0F B7 02 66 85 C0 74 ??";
+        public const string FNameCtorWideFallbackPattern =
+            "48 89 5C 24 ?? 57 48 83 EC ?? 48 8B D9 ?? ?? ?? ?? ?? 33 C9 41 8B F8 4C 8B DA ?? ?? ?? ?? ?? ?? 48 85 D2 74 ?? 0F B7 02 66 85 C0 74 ??";
+
         // Constant UE4.27 / Xrd777 struct offsets verified against P3R.exe and p3rpc.nativetypes.
         public const int UObjectInternalIndexOffset = 0x0C;
         public const int FUObjectItemSize = 0x18;
@@ -297,6 +303,10 @@ public sealed class P3RStateReader : IDisposable
     private int _lastFieldMajor = int.MinValue;
     private int _lastFieldMinor = int.MinValue;
     private int _lastDungeonFloor;
+    private int _lastDaysSinceApril1 = -1;
+    private P3RTimeOfDay _lastTimeOfDay = P3RTimeOfDay.Unknown;
+    private bool _isInSocialLink;
+    private string _lastLoggedRawKey = string.Empty;
     private int _cachedLevel;
     private int _cachedYen;
     private bool _hasPlayerStatsCache;
@@ -464,38 +474,94 @@ public sealed class P3RStateReader : IDisposable
                 ? ResolveMoonPhase(raw.RawMoonAge)
                 : P3RMoonPhase.Unknown;
 
-            // Calendar / Astrea progress transitions.
-            if (sequence == P3RSequenceType.AstreaProgress || raw.IsCalendarTransition)
+            bool timeChanged = timeOfDay != P3RTimeOfDay.Unknown &&
+                               _lastTimeOfDay != P3RTimeOfDay.Unknown &&
+                               timeOfDay != _lastTimeOfDay;
+
+            bool dayRolledOver = _hasEnteredGame && !raw.IsBattleActive &&
+                                 ((_lastDaysSinceApril1 >= 0 && raw.DaysSinceApril1 > _lastDaysSinceApril1) ||
+                                  (dateJumped && timeOfDay is P3RTimeOfDay.EarlyMorning or P3RTimeOfDay.Morning or P3RTimeOfDay.AM) ||
+                                  (_lastTimeOfDay is P3RTimeOfDay.DarkHour or P3RTimeOfDay.LateNight &&
+                                   timeOfDay is P3RTimeOfDay.EarlyMorning or P3RTimeOfDay.Morning or P3RTimeOfDay.AM));
+
+            if (timeChanged)
+                _isInSocialLink = false;
+
+            if (dayRolledOver)
             {
-                bool leaveDungeon = raw.CalendarChangeType != 0 || sequence == P3RSequenceType.AstreaProgress;
+                _lastDungeonSnapshot = null;
+                _lastDungeonFloor = 0;
+                _lastFieldMajor = int.MinValue;
+                _lastFieldMinor = int.MinValue;
+                _isInSocialLink = false;
+                if (_lastFieldContext is LastFieldContext.Tartarus or LastFieldContext.AbyssOfTime or LastFieldContext.FullMoonOperation)
+                    _lastFieldContext = LastFieldContext.Overworld;
+                _lastStableState = _lastStableState with
+                {
+                    LocationName = string.Empty,
+                    BlockName = string.Empty,
+                    FloorName = string.Empty,
+                    DungeonFloor = 0,
+                    IsInTartarus = false,
+                    IsInAbyssOfTime = false,
+                    IsInFullMoonOperation = false,
+                    IsDarkHourContext = false
+                };
+            }
+
+            if (raw.DaysSinceApril1 >= 0)
+                _lastDaysSinceApril1 = raw.DaysSinceApril1;
+            if (timeOfDay != P3RTimeOfDay.Unknown)
+                _lastTimeOfDay = timeOfDay;
+
+            if (sequence is P3RSequenceType.AstreaProgress or P3RSequenceType.DayTransition || raw.IsCalendarTransition)
+            {
+                bool leaveDungeon = raw.CalendarChangeType != 0 || sequence is P3RSequenceType.AstreaProgress or P3RSequenceType.DayTransition;
                 if (leaveDungeon)
                 {
                     _lastDungeonSnapshot = null;
+                    _isInSocialLink = false;
                     if (_lastFieldContext is LastFieldContext.Tartarus or LastFieldContext.AbyssOfTime or LastFieldContext.FullMoonOperation)
                         _lastFieldContext = LastFieldContext.Overworld;
                 }
 
-                string transLabel = ResolveTransitionLabel(sequence, raw.CalendarChangeType, _lastFieldContext, raw.IsEpisodeAigis);
+                var effectiveTime = timeOfDay != P3RTimeOfDay.Unknown ? timeOfDay : _lastStableState.TimeOfDay;
+                var effectiveDow = dayOfWeek ?? _lastStableState.DayOfWeek;
+                string transLabel = sequence == P3RSequenceType.DayTransition && !raw.IsCalendarTransition
+                    ? ResolveEventLabel(effectiveTime, effectiveDow, _lastFieldContext, raw.IsEpisodeAigis, raw.FieldMajor)
+                    : ResolveTransitionLabel(sequence, raw.CalendarChangeType, _lastFieldContext, raw.IsEpisodeAigis);
+
                 _lastPolledSequence = sequence;
                 _wasInBattle = raw.IsBattleActive;
 
                 if (!_hasEnteredGame)
                     return P3RGameState.MainMenuDefault with { IsReady = true, IsLoading = true, IsEpisodeAigis = raw.IsEpisodeAigis };
 
-                return _lastStableState with
+                var transState = _lastStableState with
                 {
                     IsReady = true,
-                    IsLoading = true,
+                    IsLoading = sequence != P3RSequenceType.DayTransition || raw.IsCalendarTransition,
                     IsEpisodeAigis = raw.IsEpisodeAigis,
                     Sequence = sequence,
-                    Activity = P3RActivityKind.Loading,
+                    Activity = sequence == P3RSequenceType.DayTransition && !raw.IsCalendarTransition
+                        ? P3RActivityKind.Event
+                        : P3RActivityKind.Loading,
+                    Month = month > 0 ? month : _lastStableState.Month,
+                    Day = day > 0 ? day : _lastStableState.Day,
+                    Date = date ?? _lastStableState.Date,
+                    DayOfWeek = effectiveDow,
+                    TimeOfDay = effectiveTime,
+                    IsEndgameDate = isEndgameDate,
+                    IsDateUnknown = isDateUnknown,
+                    RawMoonAge = raw.RawMoonAge,
+                    MoonPhase = moonPhase != P3RMoonPhase.Unknown ? moonPhase : _lastStableState.MoonPhase,
                     IsInTartarus = false,
                     IsInAbyssOfTime = false,
                     IsInFullMoonOperation = false,
                     IsVelvetRoom = false,
                     IsInBattle = false,
                     IsStoryBoss = false,
-                    IsDarkHourContext = timeOfDay == P3RTimeOfDay.DarkHour,
+                    IsDarkHourContext = effectiveTime == P3RTimeOfDay.DarkHour,
                     BlockName = string.Empty,
                     FloorName = string.Empty,
                     LocationName = transLabel,
@@ -503,6 +569,9 @@ public sealed class P3RStateReader : IDisposable
                     Yen = _cachedYen,
                     HasPlayerStats = _hasPlayerStatsCache
                 };
+
+                _lastStableState = transState;
+                return transState;
             }
 
             // Anime Cutscene / Movie playback.
@@ -600,10 +669,9 @@ public sealed class P3RStateReader : IDisposable
             bool exitedBattle = _wasInBattle;
             _wasInBattle = false;
 
-            // Transient empty field frame inside Tartarus/Abyss (e.g. floor transition or post-battle unload):
-            // preserve the active dungeon rather than flashing a generic event/title label.
             if (raw.FieldMajor <= 0 && !raw.IsDungeonActive &&
-                sequence is P3RSequenceType.Field or P3RSequenceType.Dungeon or P3RSequenceType.None &&
+                sequence is P3RSequenceType.Field or P3RSequenceType.None &&
+                timeOfDay is not (P3RTimeOfDay.EarlyMorning or P3RTimeOfDay.Morning or P3RTimeOfDay.AM) &&
                 _lastDungeonSnapshot.HasValue)
             {
                 var d = _lastDungeonSnapshot.Value;
@@ -647,14 +715,18 @@ public sealed class P3RStateReader : IDisposable
                 return preserved;
             }
 
-            // Story Events & Social Link Events.
             if (sequence is P3RSequenceType.Event or P3RSequenceType.SocialLinkEvent)
             {
                 var effectiveTime = timeOfDay != P3RTimeOfDay.Unknown ? timeOfDay : _lastStableState.TimeOfDay;
                 var effectiveDow = dayOfWeek ?? _lastStableState.DayOfWeek;
-                string eventLabel = sequence == P3RSequenceType.SocialLinkEvent
+                if (sequence == P3RSequenceType.SocialLinkEvent && !timeChanged)
+                    _isInSocialLink = true;
+                else
+                    _isInSocialLink = false;
+
+                string eventLabel = _isInSocialLink
                     ? "Spending Time with a Social Link"
-                    : ResolveEventLabel(effectiveTime, effectiveDow, _lastFieldContext, raw.IsEpisodeAigis);
+                    : ResolveEventLabel(effectiveTime, effectiveDow, _lastFieldContext, raw.IsEpisodeAigis, raw.FieldMajor);
 
                 bool darkContext = effectiveTime == P3RTimeOfDay.DarkHour ||
                                    _lastFieldContext is LastFieldContext.Tartarus or LastFieldContext.AbyssOfTime
@@ -665,7 +737,7 @@ public sealed class P3RStateReader : IDisposable
                     IsReady = true,
                     IsLoading = false,
                     IsEpisodeAigis = raw.IsEpisodeAigis,
-                    Sequence = sequence,
+                    Sequence = _isInSocialLink ? P3RSequenceType.SocialLinkEvent : P3RSequenceType.Event,
                     Activity = P3RActivityKind.Event,
                     Month = month > 0 ? month : _lastStableState.Month,
                     Day = day > 0 ? day : _lastStableState.Day,
@@ -691,6 +763,8 @@ public sealed class P3RStateReader : IDisposable
                 _lastStableState = eventState;
                 return eventState;
             }
+
+            _isInSocialLink = false;
 
             // Resolve standard Field, Dungeon (Tartarus / Abyss of Time), Velvet Room, or Shop.
             int currentFloor = ResolveEffectiveFloor(raw.FieldMajor, raw.FieldMinor, raw.DungeonFloorNo);
@@ -759,7 +833,12 @@ public sealed class P3RStateReader : IDisposable
             if (seqChanged || fieldChanged || currentFloor != _lastDungeonFloor ||
                 _cachedLevel != _lastStableState.PlayerLevel || _cachedYen != _lastStableState.Yen)
             {
-                LogDebug($"Raw state -> seq={raw.RawSequenceId}({sequence}), ep={(raw.IsEpisodeAigis ? "Aigis" : "Base")}, field={raw.FieldMajor}_{raw.FieldMinor}, dng={raw.IsDungeonActive}(F{currentFloor}), op={raw.FieldOperatorState}, date={month}/{day}, time={timeOfDay}, moon={moonPhase}, lv={_cachedLevel}, yen={_cachedYen}");
+                string rawKey = $"{raw.RawSequenceId}|{raw.IsEpisodeAigis}|{raw.FieldMajor}_{raw.FieldMinor}|{raw.IsDungeonActive}|{currentFloor}|{month}/{day}|{timeOfDay}|{moonPhase}|{_cachedLevel}|{_cachedYen}";
+                if (rawKey != _lastLoggedRawKey)
+                {
+                    _lastLoggedRawKey = rawKey;
+                    LogDebug($"Raw state -> seq={raw.RawSequenceId}({sequence}), ep={(raw.IsEpisodeAigis ? "Aigis" : "Base")}, field={raw.FieldMajor}_{raw.FieldMinor}, dng={raw.IsDungeonActive}(F{currentFloor}), op={raw.FieldOperatorState}, date={month}/{day}, time={timeOfDay}, moon={moonPhase}, lv={_cachedLevel}, yen={_cachedYen}");
+                }
             }
 
             _lastPolledSequence = sequence;
@@ -811,6 +890,10 @@ public sealed class P3RStateReader : IDisposable
         _lastFieldMajor = int.MinValue;
         _lastFieldMinor = int.MinValue;
         _lastDungeonFloor = 0;
+        _lastDaysSinceApril1 = -1;
+        _lastTimeOfDay = P3RTimeOfDay.Unknown;
+        _isInSocialLink = false;
+        _lastLoggedRawKey = string.Empty;
         _lastDungeonSnapshot = null;
         _hasPlayerStatsCache = false;
         _cachedLevel = 0;
@@ -1085,15 +1168,16 @@ public sealed class P3RStateReader : IDisposable
         P3RTimeOfDay timeOfDay,
         DayOfWeek? dayOfWeek,
         LastFieldContext lastContext,
-        bool isEpisodeAigis)
+        bool isEpisodeAigis,
+        int fieldMajor = 0)
     {
-        if (lastContext == LastFieldContext.Tartarus)
+        if (lastContext == LastFieldContext.Tartarus && timeOfDay == P3RTimeOfDay.DarkHour)
             return "In a Tartarus Scene";
 
         if (lastContext == LastFieldContext.AbyssOfTime)
             return "In an Abyss of Time Scene";
 
-        if (lastContext == LastFieldContext.FullMoonOperation)
+        if (lastContext == LastFieldContext.FullMoonOperation && timeOfDay == P3RTimeOfDay.DarkHour)
             return "In a Full Moon Operation Scene";
 
         if (lastContext == LastFieldContext.VelvetRoom)
@@ -1107,9 +1191,13 @@ public sealed class P3RStateReader : IDisposable
             P3RTimeOfDay.EarlyMorning => "Heading to School",
             P3RTimeOfDay.Morning or P3RTimeOfDay.AM => dayOfWeek == DayOfWeek.Sunday ? "Morning Scene" : "Attending Class",
             P3RTimeOfDay.Noon => "On Lunch Break",
+            P3RTimeOfDay.PM or P3RTimeOfDay.AfterSchool => "In a Story Scene",
+            P3RTimeOfDay.Evening => (lastContext == LastFieldContext.Dormitory || fieldMajor is 102 or 122)
+                ? "Catching Up at Iwatodai Dorm"
+                : "In a Story Scene",
             P3RTimeOfDay.DarkHour => "During the Dark Hour",
             P3RTimeOfDay.LateNight => "Late-Night Dorm Scene",
-            _ => lastContext == LastFieldContext.Dormitory ? "Catching Up at Iwatodai Dorm" : "In a Story Scene"
+            _ => "In a Story Scene"
         };
     }
 
@@ -1520,8 +1608,8 @@ public sealed class P3RStateReader : IDisposable
         private nint _gFldSubStaticClassPtrAddr;
         private nint _gUObjectArrayObjectsPtrAddr;
         private nint _gUObjectArrayNumElementsAddr;
+        private nint _fNameCtorWideAddr;
 
-        // Dynamically extracted struct offsets (defaults match Steam Astrea build).
         private int _gameViewportOffset = 0x780;
         private int _worldListOffset = 0xC38;
         private int _worldListCountOffset = 0xC40;
@@ -1542,6 +1630,15 @@ public sealed class P3RStateReader : IDisposable
 
         private nint _cachedFldSubPtr;
         private nint _cachedGlobalWorkForFldSub;
+        private nint _cachedCalendarGlobalWork;
+        private nint _cachedCalInstPtr;
+        private nint _cachedCldDatesPtr;
+        private int _cachedCldDatesCount;
+        private int _cachedDaysSinceApril1 = -1;
+        private int _cachedRawTime = -1;
+        private int _cachedRawMonth;
+        private int _cachedRawDay;
+        private int _cachedRawMoonAge = -1;
 
         public NativeP3RMemorySource(
             nint baseAddress,
@@ -1572,6 +1669,60 @@ public sealed class P3RStateReader : IDisposable
             RegisterScan(startupScanner, sharedScans, Signatures.BattleActorScanId, Signatures.BattleActorPattern, OnBattleActorFound);
             RegisterScan(startupScanner, sharedScans, Signatures.MovieSyncScanId, Signatures.MovieSyncPattern, OnMovieSyncFound);
             RegisterScan(startupScanner, sharedScans, Signatures.FieldMinorScanId, Signatures.FieldMinorPattern, OnFieldMinorFound);
+            RegisterScanWithFallback(startupScanner, sharedScans, Signatures.FNameCtorWideScanId, Signatures.FNameCtorWidePattern, Signatures.FNameCtorWideFallbackPattern, OnFNameCtorWideFound);
+        }
+
+        private void RegisterScanWithFallback(
+            IStartupScanner? startupScanner,
+            ISharedScans? sharedScans,
+            string scanId,
+            string primaryPattern,
+            string fallbackPattern,
+            Action<nint> onMatched)
+        {
+            int resolved = 0;
+            void SafeCallback(nint addr)
+            {
+                if (addr == 0 || Interlocked.Exchange(ref resolved, 1) != 0)
+                    return;
+                try
+                {
+                    onMatched(addr);
+                }
+                catch (Exception ex)
+                {
+                    LogDebug($"Scan callback failed for {scanId}: {ex.Message}");
+                }
+            }
+
+            if (sharedScans != null)
+            {
+                sharedScans.CreateListener(scanId, SafeCallback);
+                sharedScans.AddScan(scanId, primaryPattern);
+                startupScanner?.AddMainModuleScan(fallbackPattern, result =>
+                {
+                    if (result.Found)
+                        SafeCallback(_baseAddress + result.Offset);
+                });
+                return;
+            }
+
+            startupScanner?.AddMainModuleScan(primaryPattern, result =>
+            {
+                if (result.Found)
+                {
+                    SafeCallback(_baseAddress + result.Offset);
+                    return;
+                }
+
+                startupScanner.AddMainModuleScan(fallbackPattern, fallbackResult =>
+                {
+                    if (fallbackResult.Found)
+                        SafeCallback(_baseAddress + fallbackResult.Offset);
+                    else
+                        LogDebug($"Signature not found for {scanId}; falling back gracefully.");
+                });
+            });
         }
 
         private void RegisterScan(
@@ -1752,7 +1903,6 @@ public sealed class P3RStateReader : IDisposable
 
         private void OnFieldMinorFound(nint addr)
         {
-            // FLD_GET_MINOR (+9) -> GetFld (+17) -> GetUFldManagerSubsystem (+13) -> StaticClass (+10: mov rax, [rip+disp32]).
             if (!TryResolveCallTarget(addr + 9, out var getFldFn))
                 return;
             if (!TryResolveCallTarget(getFldFn + 17, out var getSubFn))
@@ -1766,6 +1916,12 @@ public sealed class P3RStateReader : IDisposable
             }
         }
 
+        private void OnFNameCtorWideFound(nint addr)
+        {
+            _fNameCtorWideAddr = addr;
+            LogDebug($"Resolved FName_Ctor_Wide=0x{_fNameCtorWideAddr:X}");
+        }
+
         public P3RRawSnapshot Capture()
         {
             if (_gEnginePtrAddr == 0 || !TryRead<nint>(_gEnginePtrAddr, out var gEngine) || !IsValidPointer(gEngine))
@@ -1775,22 +1931,32 @@ public sealed class P3RStateReader : IDisposable
             if (!IsValidPointer(globalWork))
                 return new P3RRawSnapshot { HasEngine = true, HasGlobalWork = false };
 
-            // 1. Episode Aigis mode flag (0 = Base Game, 1 = Episode Aigis).
+            if (_cachedCalendarGlobalWork != globalWork)
+            {
+                _cachedCalendarGlobalWork = globalWork;
+                _cachedCalInstPtr = 0;
+                _cachedCldDatesPtr = 0;
+                _cachedCldDatesCount = 0;
+                _cachedDaysSinceApril1 = -1;
+                _cachedRawTime = -1;
+                _cachedRawMonth = 0;
+                _cachedRawDay = 0;
+                _cachedRawMoonAge = -1;
+            }
+
             bool isEpisodeAigis = false;
             if (_hasEpisodeModeOffset && TryRead<byte>(globalWork + _episodeModeOffset, out var epByte))
                 isEpisodeAigis = epByte == 1;
 
-            // 2. Sequence state ([g_Sequence + 0x4C], falling back to UGlobalWork->mSequenceInstance_).
             int rawSeq = -1;
             nint seqPtr = 0;
             if (_gSequencePtrAddr != 0)
                 TryRead<nint>(_gSequencePtrAddr, out seqPtr);
             if (!IsValidPointer(seqPtr))
                 TryRead<nint>(globalWork + _sequenceInstanceOffset, out seqPtr);
-            if (IsValidPointer(seqPtr))
-                TryRead<int>(seqPtr + Signatures.SequenceCurrentIdOffset, out rawSeq);
+            if (IsValidPointer(seqPtr) && TryRead<int>(seqPtr + Signatures.SequenceCurrentIdOffset, out var seqVal) && seqVal is >= -1 and <= 64)
+                rawSeq = seqVal;
 
-            // 3. Movie / anime cutscene playback.
             bool isMoviePlaying = false;
             if (_gMoviePlayerPtrAddr != 0 &&
                 TryRead<nint>(_gMoviePlayerPtrAddr, out var moviePlayer) &&
@@ -1800,45 +1966,21 @@ public sealed class P3RStateReader : IDisposable
                 isMoviePlaying = activeMoviePtr != 0;
             }
 
-            // 4. Calendar date, time slot, transition flag, and Moon Age.
-            int daysSinceApril1 = -1;
-            int rawTime = -1;
-            if (TryRead<uint>(globalWork + _calendarOffset, out var daysVal) && daysVal <= 450)
-                daysSinceApril1 = (int)daysVal;
-            if (TryRead<byte>(globalWork + _calendarOffset + 4, out var timeByte))
-                rawTime = timeByte;
-
-            byte calChangeType = 0;
-            if (TryRead<nint>(globalWork + _calendarInstanceOffset, out var calInst) && IsValidPointer(calInst))
-                TryRead<byte>(calInst + Signatures.CalendarChangeTypeOffset, out calChangeType);
-            bool isCalendarTransition = calChangeType is 1 or 2;
-
-            int rawMonth = 0, rawDay = 0, rawMoonAge = -1;
-            if (daysSinceApril1 >= 0 &&
-                TryRead<nint>(globalWork + _cldCommonDataOffset, out var cldCmn) && IsValidPointer(cldCmn) &&
-                TryRead<nint>(cldCmn + Signatures.CldCommonDatesAssetOffset, out var datesAsset) && IsValidPointer(datesAsset) &&
-                TryRead<nint>(datesAsset + Signatures.CldDateAssetTArrayOffset, out var datesPtr) && IsValidPointer(datesPtr) &&
-                TryRead<int>(datesAsset + Signatures.CldDateAssetTArrayOffset + 8, out var datesCount) &&
-                daysSinceApril1 < datesCount)
-            {
-                nint itemAddr = datesPtr + daysSinceApril1 * Signatures.CldDateItemSize;
-                if (TryRead<byte>(itemAddr, out var m)) rawMonth = m;
-                if (TryRead<byte>(itemAddr + 1, out var d)) rawDay = d;
-                if (TryRead<byte>(itemAddr + 2, out var moon)) rawMoonAge = moon;
-            }
-
-            // 5. Field Major/Minor via UFldManagerSubsystem in UGlobalWork->SubsystemCollection.
             int fieldMajor = 0, fieldMinor = 0, operatorState = 0;
             nint fldSub = ResolveFieldSubsystem(globalWork);
             if (IsValidPointer(fldSub))
             {
-                TryRead<int>(fldSub + Signatures.FldSubMajorOffset, out fieldMajor);
-                TryRead<int>(fldSub + Signatures.FldSubMinorOffset, out fieldMinor);
-                if (TryRead<nint>(fldSub + Signatures.FldSubOperatorOffset, out var opPtr) && IsValidPointer(opPtr))
-                    TryRead<int>(opPtr + Signatures.FldOperatorStateOffset, out operatorState);
+                if (TryRead<int>(fldSub + Signatures.FldSubMajorOffset, out var fm) && fm is >= 0 and <= 9999)
+                    fieldMajor = fm;
+                if (TryRead<int>(fldSub + Signatures.FldSubMinorOffset, out var fn) && fn is >= 0 and <= 9999)
+                    fieldMinor = fn;
+                if (TryRead<nint>(fldSub + Signatures.FldSubOperatorOffset, out var opPtr) && IsValidPointer(opPtr) &&
+                    TryRead<int>(opPtr + Signatures.FldOperatorStateOffset, out var opVal) && opVal is >= 0 and <= 32)
+                {
+                    operatorState = opVal;
+                }
             }
 
-            // 6. Active Tartarus / Abyss of Time Dungeon object & floor number.
             bool isDungeonActive = false;
             int dungeonFloor = 0;
             if (_gDungeonObjPtrAddr != 0 &&
@@ -1850,10 +1992,6 @@ public sealed class P3RStateReader : IDisposable
                     dungeonFloor = flr;
             }
 
-            // 7. Active Battle detection:
-            // Primary: ABtlManager (g_BtlManager) drives ALL battles (Tartarus/Abyss shadow encounters + scripted/story bosses).
-            //   mState_ == 1 (starting) or mState_ == 3 with live mBattleControl_ (fighting); ABtlManager::Tick resets mState_ to 0 on battle end.
-            // Enrichment: BtlScriptCommandEventBattle (g_BattleActor) provides BattleType (Event vs Field) and AI_CHK_BOSS for scripted/story fights.
             bool isBattleActive = false;
             int battleType = 0;
             int encounterId = 0;
@@ -1873,7 +2011,7 @@ public sealed class P3RStateReader : IDisposable
                 {
                     isBattleActive = true;
                     int encountOff = _btlMgrStateOffset - Signatures.BtlMgrEncountIdDeltaFromState;
-                    if (encountOff > 0 && TryRead<int>(btlMgr + encountOff, out var mgrEncountId) && mgrEncountId > 0)
+                    if (encountOff > 0 && TryRead<int>(btlMgr + encountOff, out var mgrEncountId) && mgrEncountId is > 0 and <= 100_000)
                         encounterId = mgrEncountId;
                 }
             }
@@ -1888,12 +2026,90 @@ public sealed class P3RStateReader : IDisposable
             {
                 isBattleActive = true;
                 TryRead<int>(btlActor + Signatures.BattleActorTypeOffset, out battleType);
-                if (encounterId <= 0)
-                    TryRead<int>(btlActor + Signatures.BattleActorEncounterIdOffset, out encounterId);
+                if (encounterId <= 0 && TryRead<int>(btlActor + Signatures.BattleActorEncounterIdOffset, out var actorEncountId) && actorEncountId is > 0 and <= 100_000)
+                    encounterId = actorEncountId;
                 isBossFlag = TryReadBattleIsBoss(btlActor);
             }
 
-            // 8. Protagonist Level (Makoto = Unit[1], Aigis = Unit[12]) and Yen (always passively read so live config toggles apply at 0ms).
+            bool inCombatContext = isBattleActive || operatorState == Signatures.FldOperatorStateBattle;
+
+            int daysSinceApril1 = -1;
+            int rawTime = -1;
+            if (TryRead<uint>(globalWork + _calendarOffset, out var daysVal) && daysVal <= 450)
+                daysSinceApril1 = (int)daysVal;
+            else if (inCombatContext && _cachedDaysSinceApril1 >= 0)
+                daysSinceApril1 = _cachedDaysSinceApril1;
+
+            if (TryRead<byte>(globalWork + _calendarOffset + 4, out var timeByte) && timeByte <= 9)
+                rawTime = timeByte;
+            else if (inCombatContext && _cachedRawTime >= 0)
+                rawTime = _cachedRawTime;
+
+            byte calChangeType = 0;
+            nint calInst = 0;
+            if (TryRead<nint>(globalWork + _calendarInstanceOffset, out var liveCalInst) && IsValidPointer(liveCalInst))
+            {
+                calInst = liveCalInst;
+                if (!inCombatContext)
+                    _cachedCalInstPtr = liveCalInst;
+            }
+            else if (inCombatContext && IsValidPointer(_cachedCalInstPtr))
+            {
+                calInst = _cachedCalInstPtr;
+            }
+            if (IsValidPointer(calInst))
+                TryRead<byte>(calInst + Signatures.CalendarChangeTypeOffset, out calChangeType);
+            bool isCalendarTransition = calChangeType is 1 or 2;
+
+            nint datesPtr = 0;
+            int datesCount = 0;
+            if (TryRead<nint>(globalWork + _cldCommonDataOffset, out var cldCmn) && IsValidPointer(cldCmn) &&
+                TryRead<nint>(cldCmn + Signatures.CldCommonDatesAssetOffset, out var datesAsset) && IsValidPointer(datesAsset) &&
+                TryRead<nint>(datesAsset + Signatures.CldDateAssetTArrayOffset, out var liveDatesPtr) && IsValidPointer(liveDatesPtr) &&
+                TryRead<int>(datesAsset + Signatures.CldDateAssetTArrayOffset + 8, out var liveDatesCount) &&
+                liveDatesCount is > 0 and <= 1024)
+            {
+                datesPtr = liveDatesPtr;
+                datesCount = liveDatesCount;
+                if (!inCombatContext)
+                {
+                    _cachedCldDatesPtr = liveDatesPtr;
+                    _cachedCldDatesCount = liveDatesCount;
+                }
+            }
+            else if (inCombatContext && IsValidPointer(_cachedCldDatesPtr) && _cachedCldDatesCount is > 0 and <= 1024)
+            {
+                datesPtr = _cachedCldDatesPtr;
+                datesCount = _cachedCldDatesCount;
+            }
+
+            int rawMonth = 0, rawDay = 0, rawMoonAge = -1;
+            if (daysSinceApril1 >= 0 && IsValidPointer(datesPtr) && daysSinceApril1 < datesCount)
+            {
+                nint itemAddr = datesPtr + daysSinceApril1 * Signatures.CldDateItemSize;
+                if (TryRead<byte>(itemAddr, out var m) && m is >= 1 and <= 12) rawMonth = m;
+                if (TryRead<byte>(itemAddr + 1, out var d) && d is >= 1 and <= 31) rawDay = d;
+                if (TryRead<byte>(itemAddr + 2, out var moon) && moon <= 29) rawMoonAge = moon;
+            }
+            else if (inCombatContext)
+            {
+                rawMonth = _cachedRawMonth;
+                rawDay = _cachedRawDay;
+                rawMoonAge = _cachedRawMoonAge;
+            }
+
+            if (!inCombatContext && daysSinceApril1 >= 0)
+            {
+                _cachedDaysSinceApril1 = daysSinceApril1;
+                if (rawTime >= 0) _cachedRawTime = rawTime;
+                if (rawMonth > 0 && rawDay > 0)
+                {
+                    _cachedRawMonth = rawMonth;
+                    _cachedRawDay = rawDay;
+                }
+                if (rawMoonAge >= 0) _cachedRawMoonAge = rawMoonAge;
+            }
+
             int playerLevel = 0;
             int heroIndex = isEpisodeAigis ? Signatures.AstreaHeroUnitIndex : Signatures.BaseHeroUnitIndex;
             nint levelAddr = globalWork + Signatures.UnitArrayOffset + heroIndex * Signatures.UnitStride + Signatures.UnitLevelOffset;
@@ -2040,6 +2256,8 @@ public sealed class P3RStateReader : IDisposable
 
             int chunkIndex = internalIdx >> 16;
             int withinChunk = internalIdx & 0xFFFF;
+            if (chunkIndex is < 0 or > 1024)
+                return false;
 
             if (!TryRead<nint>(_gUObjectArrayObjectsPtrAddr, out var chunksPtr) || !IsValidPointer(chunksPtr))
                 return false;
@@ -2053,11 +2271,10 @@ public sealed class P3RStateReader : IDisposable
             if (!TryRead<uint>(itemAddr + Signatures.FUObjectItemFlagsOffset, out var flags))
                 return false;
 
-            // Bit 29 = PendingKill in UE 4.27 FUObjectItem::Flags.
             return ((flags >> 29) & 1) == 0;
         }
 
-        private static bool IsValidPointer(nint ptr) => (nuint)ptr > 0x10000;
+        private static bool IsValidPointer(nint ptr) => (nuint)ptr >= 0x10000 && (nuint)ptr < 0x0000800000000000UL;
 
         private bool TryResolveRipRelative(nint instructionAddress, int dispOffset, int instructionLength, out nint targetAddress)
         {

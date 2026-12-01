@@ -54,7 +54,7 @@ public class PresenceTests
         var tartarus = new P3RGameState
         {
             IsReady = true,
-            Sequence = P3RSequenceType.Dungeon,
+            Sequence = P3RSequenceType.Field,
             Activity = P3RActivityKind.Tartarus,
             Date = new DateOnly(2009, 6, 7),
             TimeOfDay = P3RTimeOfDay.DarkHour,
@@ -124,7 +124,7 @@ public class PresenceTests
         var tartarus = new P3RGameState
         {
             IsReady = true,
-            Sequence = P3RSequenceType.Dungeon,
+            Sequence = P3RSequenceType.Field,
             Activity = P3RActivityKind.Tartarus,
             Month = 6,
             Day = 15,
@@ -209,14 +209,14 @@ public class PresenceTests
     {
         var config = new Config { HideSpoilers = true };
         var resolved = P3RStateReader.ResolveFieldInfo(
-            major: 207, minor: 101, sequence: P3RSequenceType.Dungeon,
+            major: 207, minor: 101, sequence: P3RSequenceType.Field,
             isDungeonActive: true, dungeonFloorNo: 254, isEpisodeAigis: false,
             isStoryBoss: false, isEndgameDate: true);
 
         var state = new P3RGameState
         {
             IsReady = true,
-            Sequence = P3RSequenceType.Dungeon,
+            Sequence = P3RSequenceType.Field,
             Activity = resolved.Activity,
             Month = 1,
             Day = 31,
@@ -276,7 +276,7 @@ public class PresenceTests
         var state = new P3RGameState
         {
             IsReady = true,
-            Sequence = P3RSequenceType.Dungeon,
+            Sequence = P3RSequenceType.Field,
             Activity = P3RActivityKind.Battle,
             LocationName = "Tartarus: Thebel",
             BlockName = "Tartarus: Thebel",
@@ -311,7 +311,7 @@ public class PresenceTests
         var state = new P3RGameState
         {
             IsReady = true,
-            Sequence = P3RSequenceType.Dungeon,
+            Sequence = P3RSequenceType.Field,
             Activity = P3RActivityKind.Battle,
             LocationName = "Tartarus: Yabbashah",
             BlockName = "Tartarus: Yabbashah",
@@ -340,7 +340,7 @@ public class PresenceTests
         var state = new P3RGameState
         {
             IsReady = true,
-            Sequence = P3RSequenceType.Dungeon,
+            Sequence = P3RSequenceType.Field,
             Activity = P3RActivityKind.Battle,
             LocationName = "Full Moon Operation",
             IsInBattle = true
@@ -399,7 +399,7 @@ public class PresenceTests
         string expectedLocation, string expectedFloor, P3RActivityKind expectedActivity, bool expectedSpoiler)
     {
         var resolved = P3RStateReader.ResolveFieldInfo(
-            major, minor, P3RSequenceType.Dungeon,
+            major, minor, P3RSequenceType.Field,
             isDungeonActive: isDng, dungeonFloorNo: floorNo, isEpisodeAigis: false,
             isStoryBoss: false, isEndgameDate: false);
 
@@ -423,7 +423,7 @@ public class PresenceTests
         int major, int floorNo, string expectedBlock, string expectedFloor, bool expectedSpoiler)
     {
         var resolved = P3RStateReader.ResolveFieldInfo(
-            major, 101, P3RSequenceType.Dungeon,
+            major, 101, P3RSequenceType.Field,
             isDungeonActive: true, dungeonFloorNo: floorNo, isEpisodeAigis: true,
             isStoryBoss: false, isEndgameDate: false);
 
