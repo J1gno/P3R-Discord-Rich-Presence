@@ -2,7 +2,7 @@
   "ModId": "p3rpc.rpc",
   "ModName": "Persona 3 Reload Rich Presence",
   "ModAuthor": "J1gno",
-  "ModVersion": "1.0.1",
+  "ModVersion": "1.0.2",
   "ModDescription": "Adds customizable Discord Rich Presence support to Persona 3 Reload PC (Base Game & Episode Aigis).",
   "ModDll": "p3rpc.rpc.dll",
   "ModIcon": "Preview.png",

@@ -766,6 +766,16 @@ public sealed class P3RStateReader : IDisposable
 
             _isInSocialLink = false;
 
+            if (raw.FieldMajor <= 0 && !raw.IsDungeonActive &&
+                sequence == P3RSequenceType.Field &&
+                _hasEnteredGame &&
+                !dayRolledOver &&
+                !string.IsNullOrEmpty(_lastStableState.LocationName))
+            {
+                _lastPolledSequence = sequence;
+                return _lastStableState;
+            }
+
             // Resolve standard Field, Dungeon (Tartarus / Abyss of Time), Velvet Room, or Shop.
             int currentFloor = ResolveEffectiveFloor(raw.FieldMajor, raw.FieldMinor, raw.DungeonFloorNo);
             var fieldInfo = ResolveFieldInfo(

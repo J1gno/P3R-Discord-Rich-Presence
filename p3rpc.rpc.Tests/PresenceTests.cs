@@ -536,4 +536,29 @@ public class PresenceTests
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void Config_CategoryDisplayOrders_PlaceAdvancedSectionAtBottom()
+    {
+        var props = typeof(Config).GetProperties()
+            .Select(p => new
+            {
+                Category = p.GetCustomAttributes(typeof(System.ComponentModel.CategoryAttribute), false)
+                    .Cast<System.ComponentModel.CategoryAttribute>().FirstOrDefault()?.Category,
+                Order = p.GetCustomAttributes(typeof(System.ComponentModel.DataAnnotations.DisplayAttribute), false)
+                    .Cast<System.ComponentModel.DataAnnotations.DisplayAttribute>().FirstOrDefault()?.GetOrder()
+            })
+            .Where(x => x.Category != null)
+            .ToList();
+
+        Assert.All(props, p => Assert.True(p.Order.HasValue));
+
+        int maxSimple = props.Where(p => p.Category!.StartsWith("1.")).Max(p => p.Order!.Value);
+        int minVisibility = props.Where(p => p.Category!.StartsWith("2.")).Min(p => p.Order!.Value);
+        int maxVisibility = props.Where(p => p.Category!.StartsWith("2.")).Max(p => p.Order!.Value);
+        int minAdvanced = props.Where(p => p.Category!.StartsWith("3.")).Min(p => p.Order!.Value);
+
+        Assert.True(maxSimple < minVisibility);
+        Assert.True(maxVisibility < minAdvanced);
+    }
 }

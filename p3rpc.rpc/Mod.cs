@@ -185,7 +185,7 @@ public sealed class Mod : ModBase
             _lastBuiltConfig = _configuration;
         }
 
-        if (_discordClient is not { IsDisposed: false } client)
+        if (_discordClient is not { IsDisposed: false } client || !_discordConnected)
             return;
 
         if (_pushScheduler.TryTakeDue(nowMs, out var due, out long waitedMs))
@@ -203,18 +203,27 @@ public sealed class Mod : ModBase
                 ScheduleReconnectBackoffLocked();
             }
         }
-        else if (_discordConnected && nowMs - _lastIpcTouchMs >= KeepAliveIntervalMs)
+        else if (nowMs - _lastIpcTouchMs >= KeepAliveIntervalMs)
         {
-            try
+            _lastIpcTouchMs = nowMs;
+            if (!client.IsInitialized)
             {
-                client.Invoke();
-                _lastIpcTouchMs = nowMs;
-            }
-            catch (Exception ex)
-            {
-                _logger.WriteLine($"[{_modConfig.ModId}] Discord keep-alive failed; scheduling reconnect: {ex.Message}", Color.Orange);
+                _discordConnected = false;
                 _reconnectRequested = true;
                 ScheduleReconnectBackoffLocked();
+            }
+            else if (!client.AutoEvents)
+            {
+                try
+                {
+                    client.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    _logger.WriteLine($"[{_modConfig.ModId}] Discord keep-alive failed; scheduling reconnect: {ex.Message}", Color.Orange);
+                    _reconnectRequested = true;
+                    ScheduleReconnectBackoffLocked();
+                }
             }
         }
     }
