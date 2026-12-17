@@ -28,11 +28,17 @@ public class StressTests
 
         string[] wildTemplates =
         {
-            "", "   ", "X", "{Location}", "{Date} - {TimeOfDay} | {MoonPhase} | {Yen}",
-            "Lv. {Level} | {Block} ({Floor})", "{NonExistent} - | - {Unknown}",
+            "", "   ", "X", "{Location}", "{Date} - {TimeOfDay} | {MoonPhase} | {Protagonist} | {Yen}",
+            "{Protagonist} | Lv. {Level} | {Block} ({Floor})", "{NonExistent} - | - {Unknown}",
             string.Concat(Enumerable.Repeat("🌙", 80)) + " {Location}",
             new string('¥', 90) + " {Block}",
             "{{{Location}}} -- | -- ({Floor})"
+        };
+
+        string[] wildNames =
+        {
+            "", "A", "Makoto Yuki", "Aigis", "結城 理", "Jean-Luc",
+            string.Concat(Enumerable.Repeat("藍", 50))
         };
 
         Parallel.For(0, 10_000, i =>
@@ -72,6 +78,7 @@ public class StressTests
                 IsInBattle = activity == P3RActivityKind.Battle,
                 IsStoryBoss = isSpoiler && activity == P3RActivityKind.Battle,
                 IsSpoilerArea = isSpoiler,
+                ProtagonistName = wildNames[rng.Next(wildNames.Length)],
                 PlayerLevel = rng.Next(-5, 110),
                 Yen = rng.Next(-100, 10_000_000)
             };
@@ -88,6 +95,7 @@ public class StressTests
                 ShowDateAndTime = rng.Next(2) == 0,
                 ShowMoonPhase = rng.Next(2) == 0,
                 ShowBattleStatus = rng.Next(2) == 0,
+                ShowProtagonistName = rng.Next(2) == 0,
                 ShowPlayerLevel = rng.Next(2) == 0,
                 ShowYen = rng.Next(2) == 0,
                 ShowLargeImage = rng.Next(2) == 0,

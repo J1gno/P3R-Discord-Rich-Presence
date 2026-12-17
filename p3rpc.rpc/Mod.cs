@@ -131,16 +131,16 @@ public sealed class Mod : ModBase
                 if (_reconnectRequested)
                 {
                     _reconnectRequested = false;
-                    TeardownDiscordClientLocked();
+                    TeardownDiscordClientLocked(clearPresence: false);
+                    if (_nextReconnectAttemptUtc <= DateTime.UtcNow)
+                        ScheduleReconnectBackoffLocked();
                 }
 
-                if ((_discordClient == null || _discordClient.IsDisposed) &&
-                    (DateTime.UtcNow < _nextReconnectAttemptUtc || !EnsureDiscordClientLocked(forceRecreate: false)))
-                {
-                    return;
-                }
+                if ((_discordClient == null || _discordClient.IsDisposed) && DateTime.UtcNow >= _nextReconnectAttemptUtc)
+                    EnsureDiscordClientLocked(forceRecreate: false);
             }
 
+            // Always poll passive game state even while Discord is offline/reconnecting so dungeon/save context stays warm.
             var gameState = _stateReader.ReadState();
             long nowMs = Environment.TickCount64;
 
@@ -173,13 +173,16 @@ public sealed class Mod : ModBase
 
         bool configChanged = !ReferenceEquals(_configuration, _lastBuiltConfig);
         bool yenChanged = _lastBuiltState != null && gameState.Yen != _lastBuiltState.Yen;
-        bool stateChanged = gameState != _lastBuiltState || yenChanged || configChanged;
+        bool nameChanged = _lastBuiltState != null &&
+            !string.Equals(gameState.ProtagonistName, _lastBuiltState.ProtagonistName, StringComparison.Ordinal);
+        bool stateChanged = gameState != _lastBuiltState || yenChanged || nameChanged || configChanged;
 
         if (stateChanged)
         {
             var presence = BuildPresence(gameState, _configuration, _sessionStartUtc, _battleStartUtc);
             bool immediate = configChanged ||
-                (yenChanged && _configuration.ShowYen && _configuration.DisplayStyle != PresenceDisplayStyle.Minimal);
+                (yenChanged && _configuration.ShowYen && _configuration.DisplayStyle != PresenceDisplayStyle.Minimal) ||
+                (nameChanged && _configuration.ShowProtagonistName && _configuration.DisplayStyle != PresenceDisplayStyle.Minimal);
             _pushScheduler.Offer(ComputeFingerprint(presence), presence, nowMs, immediate);
             _lastBuiltState = gameState;
             _lastBuiltConfig = _configuration;
@@ -332,7 +335,7 @@ public sealed class Mod : ModBase
         }
     }
 
-    private void TeardownDiscordClientLocked()
+    private void TeardownDiscordClientLocked(bool clearPresence = true)
     {
         if (_discordClient == null)
             return;
@@ -341,7 +344,8 @@ public sealed class Mod : ModBase
         {
             if (!_discordClient.IsDisposed)
             {
-                _discordClient.ClearPresence();
+                if (clearPresence && _discordConnected)
+                    _discordClient.ClearPresence();
                 _discordClient.Dispose();
             }
         }
@@ -379,6 +383,9 @@ public sealed class Mod : ModBase
         string blockText = ResolveBlockText(state, config, maskSpoilers);
         string floorText = minimal ? string.Empty : ResolveFloorText(state, config, maskSpoilers);
         string locationText = ResolveLocationText(state, config, maskSpoilers, showBattle);
+        string protagonistText = !minimal && config.ShowProtagonistName && !string.IsNullOrWhiteSpace(state.ProtagonistName)
+            ? state.ProtagonistName
+            : string.Empty;
         string levelText = !minimal && config.ShowPlayerLevel && state.PlayerLevel > 0
             ? state.PlayerLevel.ToString(CultureInfo.InvariantCulture)
             : string.Empty;
@@ -401,6 +408,9 @@ public sealed class Mod : ModBase
             ["Dungeon"] = blockText,
             ["Tartarus"] = blockText,
             ["Floor"] = floorText,
+            ["Protagonist"] = protagonistText,
+            ["Name"] = protagonistText,
+            ["Hero"] = protagonistText,
             ["Level"] = levelText,
             ["Yen"] = yenText,
             ["Activity"] = activityText,
@@ -478,8 +488,8 @@ public sealed class Mod : ModBase
             string bottom = config.DisplayStyle switch
             {
                 PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
-                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | Lv. {Level} | {Floor} | {Yen}",
-                _ => "Lv. {Level} | {Floor} | {Yen}"
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {Protagonist} | Lv. {Level} | {Floor} | {Yen}",
+                _ => "{Protagonist} | Lv. {Level} | {Floor} | {Yen}"
             };
             return (details, bottom);
         }
@@ -489,10 +499,10 @@ public sealed class Mod : ModBase
             string bottom = config.DisplayStyle switch
             {
                 PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
-                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {MoonPhase} | Lv. {Level} | {Yen}",
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {MoonPhase} | {Protagonist} | Lv. {Level} | {Yen}",
                 _ => state.IsDarkHourContext
-                    ? "{Date} - {TimeOfDay} | Lv. {Level} | {Yen}"
-                    : "{Date} - {TimeOfDay} | {MoonPhase} | Lv. {Level} | {Yen}"
+                    ? "{Date} - {TimeOfDay} | {Protagonist} | Lv. {Level} | {Yen}"
+                    : "{Date} - {TimeOfDay} | {MoonPhase} | {Protagonist} | Lv. {Level} | {Yen}"
             };
             return ("{Location}", bottom);
         }
@@ -503,8 +513,8 @@ public sealed class Mod : ModBase
             string bottom = config.DisplayStyle switch
             {
                 PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
-                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {MoonPhase} | Lv. {Level} | {Yen}",
-                _ => "{Date} - {TimeOfDay} | Lv. {Level} | {Yen}"
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {MoonPhase} | {Protagonist} | Lv. {Level} | {Yen}",
+                _ => "{Date} - {TimeOfDay} | {Protagonist} | Lv. {Level} | {Yen}"
             };
             return (details, bottom);
         }
@@ -514,15 +524,15 @@ public sealed class Mod : ModBase
             string bottom = config.DisplayStyle switch
             {
                 PresenceDisplayStyle.Minimal => "{Date} - {TimeOfDay}",
-                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {MoonPhase} | Lv. {Level} | {Yen}",
-                _ => "{Date} - {TimeOfDay} | Lv. {Level} | {Yen}"
+                PresenceDisplayStyle.Detailed => "{Date} - {TimeOfDay} | {MoonPhase} | {Protagonist} | Lv. {Level} | {Yen}",
+                _ => "{Date} - {TimeOfDay} | {Protagonist} | Lv. {Level} | {Yen}"
             };
             return ("{Location}", bottom);
         }
 
         string overworldBottom = config.DisplayStyle == PresenceDisplayStyle.Minimal
             ? "{Date} - {TimeOfDay}"
-            : "{Date} - {TimeOfDay} | {MoonPhase} | Lv. {Level} | {Yen}";
+            : "{Date} - {TimeOfDay} | {MoonPhase} | {Protagonist} | Lv. {Level} | {Yen}";
 
         return ("{Location}", overworldBottom);
     }
@@ -735,8 +745,10 @@ public sealed class Mod : ModBase
         lock (_syncLock)
         {
             _isSuspended = true;
+            _battleStartUtc = null;
+            _lastBattleId = 0;
             _pollTimer?.Change(Timeout.Infinite, Timeout.Infinite);
-            if (_discordClient != null && !_discordClient.IsDisposed)
+            if (_discordClient != null && !_discordClient.IsDisposed && _discordConnected)
             {
                 try { _discordClient.ClearPresence(); } catch { }
             }

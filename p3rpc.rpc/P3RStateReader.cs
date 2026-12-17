@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace p3rpc.rpc;
 
@@ -105,6 +106,7 @@ public sealed record P3RGameState
     public int EncounterId { get; init; }
     public bool IsSpoilerArea { get; init; }
     public string LargeImageKey { get; init; } = "p3r_logo";
+    public string ProtagonistName { get; init; } = string.Empty;
     public int PlayerLevel { get; init; }
     public int Yen { get; init; }
 
@@ -147,7 +149,9 @@ internal readonly record struct P3RRawSnapshot(
     bool IsBossFlag,
     int PlayerLevel,
     int Yen,
-    bool HasPlayerStats);
+    bool HasPlayerStats,
+    string ProtagonistName = "",
+    bool HasHeroName = false);
 
 internal interface IP3RMemorySnapshotSource
 {
@@ -224,6 +228,13 @@ public sealed class P3RStateReader : IDisposable
         public const string FieldMinorPattern =
             "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 85 C0 74 16 8B 50 58 48 8B CB E8 ?? ?? ?? ?? B8 01 00 00 00 48 83 C4 20 5B C3 33 D2";
 
+        // UGlobalWork::GetHeroName thunk -> extracts HeroNameOffset (0xC6D0 Astrea / 0xC168 Base).
+        public const string HeroNameScanId = "P3R_GetHeroName";
+        public const string HeroNamePattern =
+            "40 53 4D 8B D1 48 8D 81 ?? ?? 00 00 44 8B 4C 24 30 45 8B D8 8B DA 48 89 44 24 30 4D 8B C2 41 8B D3 8B CB 5B E9";
+        public const string HeroNameFallbackPattern =
+            "48 83 EC 28 4C 8B CA 48 8D 91 ?? ?? 00 00 41 81 F8 9B 00 00 00 0F 85";
+
         public const string FNameCtorWideScanId = "FName_Ctor_Wide";
         public const string FNameCtorWidePattern =
             "48 89 5C 24 ?? 57 48 83 EC ?? 48 8B D9 48 89 54 24 ?? 33 C9 41 8B F8 4C 8B DA 44 8B D1 4C 8B CA 48 85 D2 74 ?? 0F B7 02 66 85 C0 74 ??";
@@ -242,6 +253,12 @@ public sealed class P3RStateReader : IDisposable
         public const int UnitLevelOffset = 0x1C;        // FDatUnitWork.Status (+0x0C) + FDatUnitStatus.Level (+0x10)
         public const int BaseHeroUnitIndex = 1;         // Makoto Yuki
         public const int AstreaHeroUnitIndex = 12;      // Aigis (Episode Aigis)
+
+        // CharacterName inline struct inside UGlobalWork (UTF-8 null-terminated buffers verified in SetHeroName).
+        public const int HeroNameFirstOffset = 0x58;    // 64 bytes (0x40)
+        public const int HeroNameLastOffset = 0x98;     // 64 bytes (0x40)
+        public const int HeroNameFullOffset = 0xD8;     // 129 bytes (0x81), locale-ordered
+        public const int HeroNameReadLength = 0x101;    // 257 bytes covering FirstName..FullName in one RPM call
 
         public const int SequenceCurrentIdOffset = 0x4C;
         public const int CalendarChangeTypeOffset = 0x9C; // UCalendar.mChangeType_ (0=None, 1=TimeChange, 2=DayChange)
@@ -306,9 +323,13 @@ public sealed class P3RStateReader : IDisposable
     private int _lastDaysSinceApril1 = -1;
     private P3RTimeOfDay _lastTimeOfDay = P3RTimeOfDay.Unknown;
     private bool _isInSocialLink;
+    private const int MaxSaveFadeHoldTicks = 3;
+
     private string _lastLoggedRawKey = string.Empty;
+    private string _cachedProtagonistName = string.Empty;
     private int _cachedLevel;
     private int _cachedYen;
+    private int _saveFadeHoldTicks;
     private bool _hasPlayerStatsCache;
     private bool _hasEnteredGame;
     private volatile bool _cacheInvalidated = true;
@@ -432,11 +453,23 @@ public sealed class P3RStateReader : IDisposable
                 _lastEncounterId = 0;
             }
 
-            // Detect mid-game save-load jumps (e.g. player loads another save in a different month or level).
+            // Detect mid-game save-load jumps (e.g. player loads another save in a different month, level, or protagonist name).
             int level = _shouldReadLevel() && raw.PlayerLevel is >= 1 and <= 99 ? raw.PlayerLevel : 0;
             int yen = _shouldReadYen() && raw.HasPlayerStats && raw.Yen is >= 0 and <= 9_999_999 ? raw.Yen : 0;
+            string protagonistName = raw.IsEpisodeAigis
+                ? "Aigis"
+                : raw.HasHeroName
+                    ? SanitizeProtagonistName(raw.ProtagonistName)
+                    : _cachedProtagonistName;
+
+            bool nameChanged = _hasEnteredGame &&
+                               !string.IsNullOrEmpty(_cachedProtagonistName) &&
+                               !string.IsNullOrEmpty(protagonistName) &&
+                               !string.Equals(protagonistName, _cachedProtagonistName, StringComparison.Ordinal);
+
             bool statsJumped = _hasEnteredGame &&
-                               ((_cachedLevel > 0 && level > 0 && Math.Abs(level - _cachedLevel) >= 2) ||
+                               (nameChanged ||
+                                (_cachedLevel > 0 && level > 0 && Math.Abs(level - _cachedLevel) >= 2) ||
                                 (_hasPlayerStatsCache && _shouldReadYen() && Math.Abs(yen - _cachedYen) >= 100_000));
 
             var (month, day, date, dayOfWeek, isEndgameDate, isDateUnknown) = ResolveCalendarDate(
@@ -445,14 +478,30 @@ public sealed class P3RStateReader : IDisposable
             bool dateJumped = _hasEnteredGame && _lastStableState.Month > 0 && month > 0 &&
                               (month != _lastStableState.Month || day != _lastStableState.Day);
 
-            // During in-game Load Data fade frames, P3R writes the new save's date/level/yen briefly before
-            // switching FieldMajor/Minor. Hold the prior state for that frame rather than mixing two saves.
+            // During in-game Load Data fade frames, P3R writes the new save's date/level/yen/name briefly before
+            // switching FieldMajor/Minor. Hold for up to 3 polls (~900ms) so we never mix saves, then commit even
+            // if Save B was saved in the exact same room (e.g., Dorm Lounge -> Dorm Lounge).
             bool fieldChanged = raw.FieldMajor != _lastFieldMajor || raw.FieldMinor != _lastFieldMinor;
             if (!raw.IsBattleActive && !raw.IsMoviePlaying && !fieldChanged && statsJumped && dateJumped && !episodeChanged)
             {
-                LogDebug($"Detected mid-save-load fade on field={raw.FieldMajor}_{raw.FieldMinor} (date {_lastStableState.Month}/{_lastStableState.Day} -> {month}/{day}); holding previous state.");
-                return _lastStableState;
+                if (_saveFadeHoldTicks < MaxSaveFadeHoldTicks)
+                {
+                    _saveFadeHoldTicks++;
+                    LogDebug($"Detected mid-save-load fade ({_saveFadeHoldTicks}/{MaxSaveFadeHoldTicks}) on field={raw.FieldMajor}_{raw.FieldMinor} (date {_lastStableState.Month}/{_lastStableState.Day} -> {month}/{day}); holding previous state.");
+                    return _lastStableState;
+                }
             }
+            _saveFadeHoldTicks = 0;
+
+            bool daysWentBackwards = _hasEnteredGame &&
+                                     _lastDaysSinceApril1 >= 0 &&
+                                     raw.DaysSinceApril1 >= 0 &&
+                                     raw.DaysSinceApril1 < _lastDaysSinceApril1;
+
+            bool saveSwitched = _hasEnteredGame && !raw.IsBattleActive &&
+                                (nameChanged || daysWentBackwards || (statsJumped && (dateJumped || fieldChanged)));
+
+            _cachedProtagonistName = protagonistName;
 
             if (level > 0)
                 _cachedLevel = level;
@@ -487,15 +536,22 @@ public sealed class P3RStateReader : IDisposable
             if (timeChanged)
                 _isInSocialLink = false;
 
-            if (dayRolledOver)
+            if (dayRolledOver || saveSwitched)
             {
                 _lastDungeonSnapshot = null;
                 _lastDungeonFloor = 0;
                 _lastFieldMajor = int.MinValue;
                 _lastFieldMinor = int.MinValue;
                 _isInSocialLink = false;
-                if (_lastFieldContext is LastFieldContext.Tartarus or LastFieldContext.AbyssOfTime or LastFieldContext.FullMoonOperation)
+                if (saveSwitched)
+                {
+                    _lastFieldContext = LastFieldContext.None;
+                    _lastLoggedRawKey = string.Empty;
+                }
+                else if (_lastFieldContext is LastFieldContext.Tartarus or LastFieldContext.AbyssOfTime or LastFieldContext.FullMoonOperation)
+                {
                     _lastFieldContext = LastFieldContext.Overworld;
+                }
                 _lastStableState = _lastStableState with
                 {
                     LocationName = string.Empty,
@@ -505,7 +561,8 @@ public sealed class P3RStateReader : IDisposable
                     IsInTartarus = false,
                     IsInAbyssOfTime = false,
                     IsInFullMoonOperation = false,
-                    IsDarkHourContext = false
+                    IsDarkHourContext = false,
+                    ProtagonistName = _cachedProtagonistName
                 };
             }
 
@@ -565,6 +622,7 @@ public sealed class P3RStateReader : IDisposable
                     BlockName = string.Empty,
                     FloorName = string.Empty,
                     LocationName = transLabel,
+                    ProtagonistName = _cachedProtagonistName,
                     PlayerLevel = _cachedLevel,
                     Yen = _cachedYen,
                     HasPlayerStats = _hasPlayerStatsCache
@@ -609,6 +667,7 @@ public sealed class P3RStateReader : IDisposable
                     BlockName = string.Empty,
                     FloorName = string.Empty,
                     LocationName = "Watching an Anime Cutscene",
+                    ProtagonistName = _cachedProtagonistName,
                     PlayerLevel = _cachedLevel,
                     Yen = _cachedYen,
                     HasPlayerStats = _hasPlayerStatsCache
@@ -642,7 +701,7 @@ public sealed class P3RStateReader : IDisposable
                     raw.FieldMajor, raw.FieldMinor, raw.IsDungeonActive, effectiveFloor,
                     isStoryBoss, isColosseo, raw.EncounterId, _activeBattleId,
                     _cachedLevel, _cachedYen, _hasPlayerStatsCache,
-                    _lastDungeonSnapshot, _lastFieldContext);
+                    _lastDungeonSnapshot, _lastFieldContext, _cachedProtagonistName);
 
                 bool enteredBattle = !_wasInBattle;
                 if (enteredBattle || raw.EncounterId != _lastStableState.EncounterId)
@@ -706,6 +765,7 @@ public sealed class P3RStateReader : IDisposable
                     HasPlayerStats = _hasPlayerStatsCache,
                     IsSpoilerArea = d.IsSpoilerArea || isEndgameDate,
                     LargeImageKey = "p3r_logo",
+                    ProtagonistName = _cachedProtagonistName,
                     PlayerLevel = _cachedLevel,
                     Yen = _cachedYen
                 };
@@ -755,6 +815,7 @@ public sealed class P3RStateReader : IDisposable
                     HasPlayerStats = _hasPlayerStatsCache,
                     IsSpoilerArea = isEndgameDate || (_lastDungeonSnapshot?.IsSpoilerArea ?? false),
                     LargeImageKey = "p3r_logo",
+                    ProtagonistName = _cachedProtagonistName,
                     PlayerLevel = _cachedLevel,
                     Yen = _cachedYen
                 };
@@ -770,6 +831,7 @@ public sealed class P3RStateReader : IDisposable
                 sequence == P3RSequenceType.Field &&
                 _hasEnteredGame &&
                 !dayRolledOver &&
+                !saveSwitched &&
                 !string.IsNullOrEmpty(_lastStableState.LocationName))
             {
                 _lastPolledSequence = sequence;
@@ -836,18 +898,20 @@ public sealed class P3RStateReader : IDisposable
                 HasPlayerStats = _hasPlayerStatsCache,
                 IsSpoilerArea = fieldInfo.IsSpoiler,
                 LargeImageKey = fieldInfo.LargeImageKey,
+                ProtagonistName = _cachedProtagonistName,
                 PlayerLevel = _cachedLevel,
                 Yen = _cachedYen
             };
 
-            if (seqChanged || fieldChanged || currentFloor != _lastDungeonFloor ||
+            if (seqChanged || fieldChanged || timeChanged || dayRolledOver || saveSwitched || nameChanged ||
+                currentFloor != _lastDungeonFloor ||
                 _cachedLevel != _lastStableState.PlayerLevel || _cachedYen != _lastStableState.Yen)
             {
-                string rawKey = $"{raw.RawSequenceId}|{raw.IsEpisodeAigis}|{raw.FieldMajor}_{raw.FieldMinor}|{raw.IsDungeonActive}|{currentFloor}|{month}/{day}|{timeOfDay}|{moonPhase}|{_cachedLevel}|{_cachedYen}";
+                string rawKey = $"{raw.RawSequenceId}|{raw.IsEpisodeAigis}|{raw.FieldMajor}_{raw.FieldMinor}|{raw.IsDungeonActive}|{currentFloor}|{month}/{day}|{timeOfDay}|{moonPhase}|{_cachedProtagonistName}|{_cachedLevel}|{_cachedYen}";
                 if (rawKey != _lastLoggedRawKey)
                 {
                     _lastLoggedRawKey = rawKey;
-                    LogDebug($"Raw state -> seq={raw.RawSequenceId}({sequence}), ep={(raw.IsEpisodeAigis ? "Aigis" : "Base")}, field={raw.FieldMajor}_{raw.FieldMinor}, dng={raw.IsDungeonActive}(F{currentFloor}), op={raw.FieldOperatorState}, date={month}/{day}, time={timeOfDay}, moon={moonPhase}, lv={_cachedLevel}, yen={_cachedYen}");
+                    LogDebug($"Raw state -> seq={raw.RawSequenceId}({sequence}), ep={(raw.IsEpisodeAigis ? "Aigis" : "Base")}, field={raw.FieldMajor}_{raw.FieldMinor}, dng={raw.IsDungeonActive}(F{currentFloor}), op={raw.FieldOperatorState}, date={month}/{day}, time={timeOfDay}, moon={moonPhase}, name='{_cachedProtagonistName}', lv={_cachedLevel}, yen={_cachedYen}");
                 }
             }
 
@@ -906,8 +970,10 @@ public sealed class P3RStateReader : IDisposable
         _lastLoggedRawKey = string.Empty;
         _lastDungeonSnapshot = null;
         _hasPlayerStatsCache = false;
+        _cachedProtagonistName = string.Empty;
         _cachedLevel = 0;
         _cachedYen = 0;
+        _saveFadeHoldTicks = 0;
     }
 
     private void ResetSessionCaches(P3RSequenceType sequence)
@@ -946,8 +1012,13 @@ public sealed class P3RStateReader : IDisposable
         int yen,
         bool hasPlayerStats,
         DungeonSnapshot? dungeonSnapshot = null,
-        LastFieldContext lastContext = LastFieldContext.None)
+        LastFieldContext lastContext = LastFieldContext.None,
+        string? protagonistName = null)
     {
+        string effectiveName = !string.IsNullOrWhiteSpace(protagonistName)
+            ? protagonistName
+            : (isEpisodeAigis ? "Aigis" : prior.ProtagonistName);
+
         if (isColosseo)
         {
             return new P3RGameState
@@ -980,6 +1051,7 @@ public sealed class P3RStateReader : IDisposable
                 EncounterId = encounterId,
                 IsSpoilerArea = true,
                 LargeImageKey = "battle",
+                ProtagonistName = "Aigis",
                 PlayerLevel = level > 0 ? level : prior.PlayerLevel,
                 Yen = hasPlayerStats ? yen : (yen > 0 ? yen : prior.Yen)
             };
@@ -1022,6 +1094,7 @@ public sealed class P3RStateReader : IDisposable
                 EncounterId = encounterId,
                 IsSpoilerArea = spoiler,
                 LargeImageKey = "battle",
+                ProtagonistName = effectiveName,
                 PlayerLevel = level > 0 ? level : prior.PlayerLevel,
                 Yen = hasPlayerStats ? yen : (yen > 0 ? yen : prior.Yen)
             };
@@ -1063,6 +1136,7 @@ public sealed class P3RStateReader : IDisposable
             EncounterId = encounterId,
             IsSpoilerArea = prior.IsSpoilerArea || isEndgameDate || isStoryBoss,
             LargeImageKey = "battle",
+            ProtagonistName = effectiveName,
             PlayerLevel = level > 0 ? level : prior.PlayerLevel,
             Yen = hasPlayerStats ? yen : (yen > 0 ? yen : prior.Yen)
         };
@@ -1587,6 +1661,68 @@ public sealed class P3RStateReader : IDisposable
         _ => string.Empty
     };
 
+    /// <summary>
+    /// Decodes P3R's inline UGlobalWork.Name UTF-8 slice (+0x58..+0x158: FirstName[0x40], LastName[0x40], FullName[0x81]).
+    /// Prefers locale-ordered FullName and falls back to combining FirstName + LastName.
+    /// </summary>
+    internal static string DecodeHeroName(ReadOnlySpan<byte> buffer)
+    {
+        if (buffer.Length < Signatures.HeroNameReadLength)
+            return string.Empty;
+
+        string fullName = DecodeNullTerminatedUtf8(buffer.Slice(0x80, 0x81));
+        if (!string.IsNullOrEmpty(fullName))
+            return fullName;
+
+        string firstName = DecodeNullTerminatedUtf8(buffer.Slice(0x00, 0x40));
+        string lastName = DecodeNullTerminatedUtf8(buffer.Slice(0x40, 0x40));
+
+        if (string.IsNullOrEmpty(firstName))
+            return lastName;
+        if (string.IsNullOrEmpty(lastName))
+            return firstName;
+
+        return $"{firstName} {lastName}";
+    }
+
+    private static string DecodeNullTerminatedUtf8(ReadOnlySpan<byte> slice)
+    {
+        int len = slice.IndexOf((byte)0);
+        if (len < 0)
+            len = slice.Length;
+        if (len == 0)
+            return string.Empty;
+
+        return SanitizeProtagonistName(Encoding.UTF8.GetString(slice.Slice(0, len)));
+    }
+
+    internal static string SanitizeProtagonistName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return string.Empty;
+
+        var sb = new StringBuilder(raw.Length);
+        bool prevSpace = false;
+        foreach (char c in raw)
+        {
+            if (char.IsControl(c) || c == '\uFFFD')
+                continue;
+            if (char.IsWhiteSpace(c))
+            {
+                if (sb.Length > 0 && !prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+                continue;
+            }
+            sb.Append(c);
+            prevSpace = false;
+        }
+
+        return sb.ToString().Trim();
+    }
+
     private void LogDebug(string message)
     {
         if (_isDebugEnabled())
@@ -1628,6 +1764,7 @@ public sealed class P3RStateReader : IDisposable
 
         private int _moneyOffset = 0x4260;
         private int _calendarOffset = 0xA8E0;
+        private int _heroNameOffset = 0xC6D0;
         private int _episodeModeOffset = 0x30A10;
         private bool _hasEpisodeModeOffset;
         private int _sequenceInstanceOffset = 0x30068;
@@ -1679,6 +1816,7 @@ public sealed class P3RStateReader : IDisposable
             RegisterScan(startupScanner, sharedScans, Signatures.BattleActorScanId, Signatures.BattleActorPattern, OnBattleActorFound);
             RegisterScan(startupScanner, sharedScans, Signatures.MovieSyncScanId, Signatures.MovieSyncPattern, OnMovieSyncFound);
             RegisterScan(startupScanner, sharedScans, Signatures.FieldMinorScanId, Signatures.FieldMinorPattern, OnFieldMinorFound);
+            RegisterScanWithFallback(startupScanner, sharedScans, Signatures.HeroNameScanId, Signatures.HeroNamePattern, Signatures.HeroNameFallbackPattern, OnHeroNameFound);
             RegisterScanWithFallback(startupScanner, sharedScans, Signatures.FNameCtorWideScanId, Signatures.FNameCtorWidePattern, Signatures.FNameCtorWideFallbackPattern, OnFNameCtorWideFound);
         }
 
@@ -1926,6 +2064,30 @@ public sealed class P3RStateReader : IDisposable
             }
         }
 
+        private void OnHeroNameFound(nint addr)
+        {
+            // Primary (GetHeroName_Thunk): +5 = 48 8D 81 [disp32] -> disp32 at +8.
+            // Fallback (CopyHeroName_Struct): +7 = 48 8D 91 [disp32] -> disp32 at +10.
+            int dispPos = 0;
+            if (TryRead<byte>(addr + 5, out var p0) && p0 == 0x48 &&
+                TryRead<byte>(addr + 6, out var p1) && p1 == 0x8D &&
+                TryRead<byte>(addr + 7, out var p2) && p2 == 0x81)
+            {
+                dispPos = 8;
+            }
+            else if (TryRead<byte>(addr + 7, out var f0) && f0 == 0x48 &&
+                     TryRead<byte>(addr + 8, out var f1) && f1 == 0x8D &&
+                     TryRead<byte>(addr + 9, out var f2) && f2 == 0x91)
+            {
+                dispPos = 10;
+            }
+
+            if (dispPos > 0 && TryRead<int>(addr + dispPos, out var off) && off is > 0x5000 and < 0x20000)
+                _heroNameOffset = off;
+
+            LogDebug($"Resolved HeroNameOffset=0x{_heroNameOffset:X}");
+        }
+
         private void OnFNameCtorWideFound(nint addr)
         {
             _fNameCtorWideAddr = addr;
@@ -2138,6 +2300,23 @@ public sealed class P3RStateReader : IDisposable
                 hasPlayerStats = true;
             }
 
+            string protagonistName = string.Empty;
+            bool hasHeroName = false;
+            if (isEpisodeAigis)
+            {
+                protagonistName = "Aigis";
+                hasHeroName = true;
+            }
+            else
+            {
+                Span<byte> heroNameBuffer = stackalloc byte[Signatures.HeroNameReadLength];
+                if (TryReadBytes(globalWork + _heroNameOffset + Signatures.HeroNameFirstOffset, heroNameBuffer))
+                {
+                    protagonistName = DecodeHeroName(heroNameBuffer);
+                    hasHeroName = true;
+                }
+            }
+
             return new P3RRawSnapshot(
                 HasEngine: true,
                 HasGlobalWork: true,
@@ -2162,7 +2341,9 @@ public sealed class P3RStateReader : IDisposable
                 IsBossFlag: isBossFlag,
                 PlayerLevel: playerLevel,
                 Yen: yen,
-                HasPlayerStats: hasPlayerStats);
+                HasPlayerStats: hasPlayerStats,
+                ProtagonistName: protagonistName,
+                HasHeroName: hasHeroName);
         }
 
         private nint ResolveGlobalWork(nint gEngine)
@@ -2307,6 +2488,18 @@ public sealed class P3RStateReader : IDisposable
                 return false;
 
             return TryResolveRipRelative(callInstructionAddress, 1, 5, out targetAddress);
+        }
+
+        private unsafe bool TryReadBytes(nint address, Span<byte> destination)
+        {
+            if (!IsValidPointer(address) || destination.IsEmpty)
+                return false;
+
+            fixed (byte* buffer = destination)
+            {
+                return ReadProcessMemory(_processHandle, address, buffer, (nuint)destination.Length, out var bytesRead)
+                       && bytesRead == (nuint)destination.Length;
+            }
         }
 
         private unsafe bool TryRead<T>(nint address, out T value) where T : unmanaged

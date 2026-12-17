@@ -443,6 +443,105 @@ public class StateReaderFlowTests
         Assert.False(scheduler.TryTakeDue(5000, out _, out _));
     }
 
+    [Fact]
+    public void MidGameSaveSwitch_SameRoomDifferentNameAndBackwardDate_UpdatesSeamlesslyWithoutDeadlockOrBleed()
+    {
+        var harness = new FakeP3RHarness
+        {
+            RawSequenceId = (int)P3RSequenceType.Field,
+            DaysSinceApril1 = 77, // June 17
+            RawMonth = 6,
+            RawDay = 17,
+            RawTimeOfDay = (int)P3RTimeOfDay.Evening,
+            FieldMajor = 102,
+            FieldMinor = 102, // Iwatodai Dorm - Lounge
+            PlayerLevel = 53,
+            Yen = 40000,
+            ProtagonistName = "Makoto Yuki",
+            HasHeroName = true
+        };
+
+        using var reader = harness.CreateReader(readYen: true);
+        var config = new Config { ShowProtagonistName = true, ShowPlayerLevel = true };
+
+        var saveA = reader.ReadState();
+        Assert.Equal("Makoto Yuki", saveA.ProtagonistName);
+        Assert.Equal("06/17 (Wed) - Evening | Makoto Yuki | Lv. 53", Mod.BuildPresence(saveA, config, SessionStart, null).State);
+
+        // Switch to Save B ALSO saved in Iwatodai Dorm Lounge (102_102) with different date, level, and protagonist name.
+        harness.DaysSinceApril1 = 204; // Oct 22
+        harness.RawMonth = 10;
+        harness.RawDay = 22;
+        harness.PlayerLevel = 99;
+        harness.Yen = 900000;
+        harness.ProtagonistName = "Minato Arisato";
+
+        // First 3 fade-hold polls protect against transient cross-save fade frames.
+        for (int i = 0; i < 3; i++)
+        {
+            var held = reader.ReadState();
+            Assert.Equal("Makoto Yuki", held.ProtagonistName);
+            Assert.Equal(6, held.Month);
+        }
+
+        // 4th poll releases the bounded fade hold and commits Save B cleanly (no permanent same-room deadlock!).
+        var saveB = reader.ReadState();
+        Assert.Equal("Minato Arisato", saveB.ProtagonistName);
+        Assert.Equal(10, saveB.Month);
+        Assert.Equal(22, saveB.Day);
+        Assert.Equal(99, saveB.PlayerLevel);
+        Assert.Equal("10/22 (Thu) - Evening | Minato Arisato | Lv. 99", Mod.BuildPresence(saveB, config, SessionStart, null).State);
+
+        // Enter Tartarus Tziah 125F on Save B, then load an EARLIER save (Save C) in an Event with same Lv. 99 & new name.
+        harness.FieldMajor = 299;
+        harness.FieldMinor = 125;
+        harness.IsDungeonActive = true;
+        harness.DungeonFloorNo = 125;
+        harness.RawTimeOfDay = (int)P3RTimeOfDay.DarkHour;
+        var tziah = reader.ReadState();
+        Assert.True(tziah.IsInTartarus);
+
+        harness.DaysSinceApril1 = 38; // May 9 (backward date jump!)
+        harness.RawMonth = 5;
+        harness.RawDay = 9;
+        harness.RawTimeOfDay = (int)P3RTimeOfDay.AfterSchool;
+        harness.IsDungeonActive = false;
+        harness.DungeonFloorNo = 0;
+        harness.FieldMajor = 101;
+        harness.FieldMinor = 121;
+        harness.RawSequenceId = (int)P3RSequenceType.Event;
+        harness.ProtagonistName = "Sakuya Shiomi";
+
+        var saveC = reader.ReadState();
+        Assert.False(saveC.IsInTartarus);
+        Assert.Equal("Sakuya Shiomi", saveC.ProtagonistName);
+        Assert.Equal("In a Story Scene", Mod.BuildPresence(saveC, config, SessionStart, null).Details);
+
+        // Switching to an unnamed New Game clears the previous protagonist name immediately (no stale name bleed).
+        harness.ProtagonistName = string.Empty;
+        harness.DaysSinceApril1 = 5; // April 6
+        harness.RawMonth = 4;
+        harness.RawDay = 6;
+        harness.PlayerLevel = 1;
+        harness.RawSequenceId = (int)P3RSequenceType.Field;
+        harness.FieldMajor = 104;
+        harness.FieldMinor = 101;
+        var newGame = reader.ReadState();
+        Assert.Equal(string.Empty, newGame.ProtagonistName);
+        Assert.DoesNotContain("Sakuya Shiomi", Mod.BuildPresence(newGame, config, SessionStart, null).State ?? string.Empty);
+
+        // Switching to Episode Aigis resolves protagonist name to "Aigis".
+        harness.IsEpisodeAigis = true;
+        harness.DaysSinceApril1 = 0;
+        harness.RawTimeOfDay = 0;
+        harness.FieldMajor = 401;
+        harness.FieldMinor = 101;
+        harness.PlayerLevel = 35;
+        var aigis = reader.ReadState();
+        Assert.Equal("Aigis", aigis.ProtagonistName);
+        Assert.Equal("Aigis | Lv. 35", Mod.BuildPresence(aigis, config, SessionStart, null).State);
+    }
+
     public class CountingLoggerProxy : DispatchProxy
     {
         private Action? _onWrite;
@@ -490,6 +589,8 @@ public class StateReaderFlowTests
         public int PlayerLevel { get; set; }
         public int Yen { get; set; }
         public bool HasPlayerStats { get; set; } = true;
+        public string ProtagonistName { get; set; } = string.Empty;
+        public bool HasHeroName { get; set; }
 
         public P3RRawSnapshot Capture() => new(
             HasEngine, HasGlobalWork, RawSequenceId, IsMoviePlaying,
@@ -498,7 +599,7 @@ public class StateReaderFlowTests
             FieldMajor, FieldMinor, FieldOperatorState,
             IsDungeonActive, DungeonFloorNo,
             IsBattleActive, BattleType, EncounterId, IsBossFlag,
-            PlayerLevel, Yen, HasPlayerStats);
+            PlayerLevel, Yen, HasPlayerStats, ProtagonistName, HasHeroName);
 
         public P3RStateReader CreateReader(bool readMoon = true, bool readLevel = true, bool readYen = false) =>
             new(NoOpLoggerProxy.Create(), () => false, () => readMoon, () => readLevel, () => readYen, this);

@@ -111,20 +111,27 @@ public class Config : Configurable<Config>
 
     [Category(CatVisibility)]
     [Display(Order = 15)]
+    [DisplayName("Show Protagonist's Name")]
+    [Description("Shows your current save's protagonist name (e.g., Makoto Yuki in Base Game, Aigis in Episode Aigis) on Discord. Updates automatically if you switch saves mid-game.")]
+    [DefaultValue(false)]
+    public bool ShowProtagonistName { get; set; } = false;
+
+    [Category(CatVisibility)]
+    [Display(Order = 16)]
     [DisplayName("Show Protagonist's Level")]
     [Description("Shows or hides the protagonist's current level (Makoto in Base Game, Aigis in Episode Aigis, e.g. Lv. 42). Turn off for a shorter bottom line.")]
     [DefaultValue(true)]
     public bool ShowPlayerLevel { get; set; } = true;
 
     [Category(CatVisibility)]
-    [Display(Order = 16)]
+    [Display(Order = 17)]
     [DisplayName("Show Current Yen")]
     [Description("Shows your current Yen balance (e.g., ¥12,450) on the bottom line.")]
     [DefaultValue(false)]
     public bool ShowYen { get; set; } = false;
 
     [Category(CatVisibility)]
-    [Display(Order = 17)]
+    [Display(Order = 18)]
     [DisplayName("Show Persona 3 Reload Logo")]
     [Description("Shows the Persona 3 Reload artwork on your Discord activity card.")]
     [DefaultValue(true)]
@@ -140,16 +147,16 @@ public class Config : Configurable<Config>
     [Category(CatAdvanced)]
     [Display(Order = 21)]
     [DisplayName("Custom Top Line (Custom Style Only)")]
-    [Description("Only used when Display Style = Custom. Tokens: {Location}, {Block}, {Floor}, {Date}, {DayOfWeek}, {TimeOfDay}, {MoonPhase}, {Level}, {Yen}, {Activity}, {Episode}.")]
+    [Description("Only used when Display Style = Custom. Tokens: {Location}, {Block}, {Floor}, {Date}, {DayOfWeek}, {TimeOfDay}, {MoonPhase}, {Protagonist}, {Level}, {Yen}, {Activity}, {Episode}.")]
     [DefaultValue("{Location}")]
     public string CustomDetailsFormat { get; set; } = "{Location}";
 
     [Category(CatAdvanced)]
     [Display(Order = 22)]
     [DisplayName("Custom Bottom Line (Custom Style Only)")]
-    [Description("Only used when Display Style = Custom. Tokens: {Location}, {Block}, {Floor}, {Date}, {DayOfWeek}, {TimeOfDay}, {MoonPhase}, {Level}, {Yen}, {Activity}, {Episode}.")]
-    [DefaultValue("{Date} - {TimeOfDay} | {MoonPhase} | Lv. {Level} | {Yen}")]
-    public string CustomStateFormat { get; set; } = "{Date} - {TimeOfDay} | {MoonPhase} | Lv. {Level} | {Yen}";
+    [Description("Only used when Display Style = Custom. Tokens: {Location}, {Block}, {Floor}, {Date}, {DayOfWeek}, {TimeOfDay}, {MoonPhase}, {Protagonist}, {Level}, {Yen}, {Activity}, {Episode}.")]
+    [DefaultValue("{Date} - {TimeOfDay} | {MoonPhase} | {Protagonist} | Lv. {Level} | {Yen}")]
+    public string CustomStateFormat { get; set; } = "{Date} - {TimeOfDay} | {MoonPhase} | {Protagonist} | Lv. {Level} | {Yen}";
 
     [Category(CatAdvanced)]
     [Display(Order = 23)]

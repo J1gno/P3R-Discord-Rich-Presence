@@ -561,4 +561,101 @@ public class PresenceTests
         Assert.True(maxSimple < minVisibility);
         Assert.True(maxVisibility < minAdvanced);
     }
+
+    [Fact]
+    public void BuildPresence_ShowProtagonistNameToggle_FormatsCleanlyAcrossPresetsAndUnicode()
+    {
+        var overworld = new P3RGameState
+        {
+            IsReady = true,
+            Sequence = P3RSequenceType.Field,
+            Activity = P3RActivityKind.Overworld,
+            Date = new DateOnly(2009, 6, 8),
+            TimeOfDay = P3RTimeOfDay.AfterSchool,
+            MoonPhase = P3RMoonPhase.FullMoon,
+            LocationName = "Paulownia Mall",
+            ProtagonistName = "Makoto Yuki",
+            PlayerLevel = 32,
+            Yen = 8466
+        };
+
+        var tartarus = new P3RGameState
+        {
+            IsReady = true,
+            Sequence = P3RSequenceType.Field,
+            Activity = P3RActivityKind.Tartarus,
+            Date = new DateOnly(2009, 6, 7),
+            TimeOfDay = P3RTimeOfDay.DarkHour,
+            LocationName = "Tartarus: Arqa",
+            BlockName = "Tartarus: Arqa",
+            FloorName = "Floor 42F",
+            IsInTartarus = true,
+            ProtagonistName = "Makoto Yuki",
+            PlayerLevel = 32,
+            Yen = 8466
+        };
+
+        var battle = tartarus with
+        {
+            Activity = P3RActivityKind.Battle,
+            IsInBattle = true
+        };
+
+        // Default config has ShowProtagonistName = false, leaving existing output unchanged.
+        var defaultCfg = new Config();
+        Assert.False(defaultCfg.ShowProtagonistName);
+        Assert.Equal("06/08 (Mon) - After School | Full Moon | Lv. 32", Mod.BuildPresence(overworld, defaultCfg, SessionStart, null).State);
+
+        var nameOn = new Config { ShowProtagonistName = true, ShowPlayerLevel = true, ShowYen = true };
+        Assert.Equal("06/08 (Mon) - After School | Full Moon | Makoto Yuki | Lv. 32 | ¥8,466", Mod.BuildPresence(overworld, nameOn, SessionStart, null).State);
+        Assert.Equal("06/07 (Sun) - Dark Hour | Makoto Yuki | Lv. 32 | ¥8,466", Mod.BuildPresence(tartarus, nameOn, SessionStart, null).State);
+        Assert.Equal("Makoto Yuki | Lv. 32 | Floor 42F | ¥8,466", Mod.BuildPresence(battle, nameOn, SessionStart, BattleStart).State);
+
+        // Name on, Level off, Yen off -> no dangling separators.
+        var nameOnly = new Config { ShowProtagonistName = true, ShowPlayerLevel = false, ShowYen = false };
+        Assert.Equal("06/08 (Mon) - After School | Full Moon | Makoto Yuki", Mod.BuildPresence(overworld, nameOnly, SessionStart, null).State);
+        Assert.Equal("Makoto Yuki | Floor 42F", Mod.BuildPresence(battle, nameOnly, SessionStart, BattleStart).State);
+
+        // Minimal mode hides protagonist name just like level/yen.
+        var minimal = new Config { DisplayStyle = PresenceDisplayStyle.Minimal, ShowProtagonistName = true };
+        Assert.Equal("06/08 (Mon) - After School", Mod.BuildPresence(overworld, minimal, SessionStart, null).State);
+
+        // Custom style supports {Protagonist}, {Name}, and {Hero} tokens plus Japanese UTF-8 names.
+        var cjk = overworld with { ProtagonistName = "結城 理" };
+        var custom = new Config
+        {
+            DisplayStyle = PresenceDisplayStyle.Custom,
+            ShowProtagonistName = true,
+            CustomDetailsFormat = "{Protagonist} @ {Location}",
+            CustomStateFormat = "{Name} | Lv. {Level}"
+        };
+        var customPresence = Mod.BuildPresence(cjk, custom, SessionStart, null);
+        Assert.Equal("結城 理 @ Paulownia Mall", customPresence.Details);
+        Assert.Equal("結城 理 | Lv. 32", customPresence.State);
+    }
+
+    [Fact]
+    public void DecodeHeroName_DecodesFullNameFallbackAndSanitizesUtf8()
+    {
+        // FullName (+0x80) preferred when populated.
+        byte[] buf = new byte[P3RStateReader.Signatures.HeroNameReadLength];
+        System.Text.Encoding.UTF8.GetBytes("Makoto").CopyTo(buf, 0x00);
+        System.Text.Encoding.UTF8.GetBytes("Yuki").CopyTo(buf, 0x40);
+        System.Text.Encoding.UTF8.GetBytes("Makoto Yuki").CopyTo(buf, 0x80);
+        Assert.Equal("Makoto Yuki", P3RStateReader.DecodeHeroName(buf));
+
+        // Falls back to FirstName + LastName if FullName is empty.
+        Array.Clear(buf, 0x80, 0x81);
+        Assert.Equal("Makoto Yuki", P3RStateReader.DecodeHeroName(buf));
+
+        // CJK UTF-8 FullName decodes cleanly and strips stray control chars.
+        Array.Clear(buf);
+        System.Text.Encoding.UTF8.GetBytes("  結城\t\r\n 理  ").CopyTo(buf, 0x80);
+        Assert.Equal("結城 理", P3RStateReader.DecodeHeroName(buf));
+
+        // Empty or short buffer returns empty string safely.
+        Array.Clear(buf);
+        Assert.Equal(string.Empty, P3RStateReader.DecodeHeroName(buf));
+        Assert.Equal(string.Empty, P3RStateReader.DecodeHeroName(new byte[16]));
+    }
 }
