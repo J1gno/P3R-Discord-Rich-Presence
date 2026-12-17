@@ -904,6 +904,7 @@ public sealed class P3RStateReader : IDisposable
             };
 
             if (seqChanged || fieldChanged || timeChanged || dayRolledOver || saveSwitched || nameChanged ||
+                !string.Equals(_cachedProtagonistName, _lastStableState.ProtagonistName, StringComparison.Ordinal) ||
                 currentFloor != _lastDungeonFloor ||
                 _cachedLevel != _lastStableState.PlayerLevel || _cachedYen != _lastStableState.Yen)
             {
@@ -1661,21 +1662,28 @@ public sealed class P3RStateReader : IDisposable
         _ => string.Empty
     };
 
+    // P3R initializes UGlobalWork.Name on a New Game with "主人公" ("Protagonist") in both FirstName and LastName
+    // ("主人公 主人公" in FullName) until the player signs the Velvet Room contract at Iwatodai Dorm on 4/6.
+    private const string DefaultHeroPlaceholder = "主人公";
+
     /// <summary>
     /// Decodes P3R's inline UGlobalWork.Name UTF-8 slice (+0x58..+0x158: FirstName[0x40], LastName[0x40], FullName[0x81]).
-    /// Prefers locale-ordered FullName and falls back to combining FirstName + LastName.
+    /// Prefers locale-ordered FullName, falls back to FirstName + LastName, and hides P3R's pre-naming placeholder.
     /// </summary>
     internal static string DecodeHeroName(ReadOnlySpan<byte> buffer)
     {
         if (buffer.Length < Signatures.HeroNameReadLength)
             return string.Empty;
 
-        string fullName = DecodeNullTerminatedUtf8(buffer.Slice(0x80, 0x81));
-        if (!string.IsNullOrEmpty(fullName))
-            return fullName;
-
         string firstName = DecodeNullTerminatedUtf8(buffer.Slice(0x00, 0x40));
         string lastName = DecodeNullTerminatedUtf8(buffer.Slice(0x40, 0x40));
+        string fullName = DecodeNullTerminatedUtf8(buffer.Slice(0x80, 0x81));
+
+        if (IsDefaultHeroPlaceholder(firstName, lastName, fullName))
+            return string.Empty;
+
+        if (!string.IsNullOrEmpty(fullName))
+            return fullName;
 
         if (string.IsNullOrEmpty(firstName))
             return lastName;
@@ -1685,6 +1693,22 @@ public sealed class P3RStateReader : IDisposable
         return $"{firstName} {lastName}";
     }
 
+    private static bool IsDefaultHeroPlaceholder(string firstName, string lastName, string fullName)
+    {
+        if (string.Equals(firstName, DefaultHeroPlaceholder, StringComparison.Ordinal) &&
+            string.Equals(lastName, DefaultHeroPlaceholder, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return IsDefaultHeroPlaceholderString(fullName);
+    }
+
+    private static bool IsDefaultHeroPlaceholderString(string name) =>
+        string.Equals(name, DefaultHeroPlaceholder, StringComparison.Ordinal) ||
+        string.Equals(name, $"{DefaultHeroPlaceholder} {DefaultHeroPlaceholder}", StringComparison.Ordinal) ||
+        string.Equals(name, $"{DefaultHeroPlaceholder}{DefaultHeroPlaceholder}", StringComparison.Ordinal);
+
     private static string DecodeNullTerminatedUtf8(ReadOnlySpan<byte> slice)
     {
         int len = slice.IndexOf((byte)0);
@@ -1693,10 +1717,16 @@ public sealed class P3RStateReader : IDisposable
         if (len == 0)
             return string.Empty;
 
-        return SanitizeProtagonistName(Encoding.UTF8.GetString(slice.Slice(0, len)));
+        return SanitizeProtagonistNameRaw(Encoding.UTF8.GetString(slice.Slice(0, len)));
     }
 
     internal static string SanitizeProtagonistName(string? raw)
+    {
+        string cleaned = SanitizeProtagonistNameRaw(raw);
+        return IsDefaultHeroPlaceholderString(cleaned) ? string.Empty : cleaned;
+    }
+
+    private static string SanitizeProtagonistNameRaw(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
             return string.Empty;

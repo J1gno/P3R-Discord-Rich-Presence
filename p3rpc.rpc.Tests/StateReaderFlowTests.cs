@@ -517,18 +517,27 @@ public class StateReaderFlowTests
         Assert.Equal("Sakuya Shiomi", saveC.ProtagonistName);
         Assert.Equal("In a Story Scene", Mod.BuildPresence(saveC, config, SessionStart, null).Details);
 
-        // Switching to an unnamed New Game clears the previous protagonist name immediately (no stale name bleed).
-        harness.ProtagonistName = string.Empty;
+        // Switching to an unnamed New Game (P3R initializes Name to "主人公 主人公" until 4/6 Velvet Room contract)
+        // suppresses the placeholder until the player enters their protagonist name.
+        harness.ProtagonistName = "主人公 主人公";
         harness.DaysSinceApril1 = 5; // April 6
         harness.RawMonth = 4;
         harness.RawDay = 6;
+        harness.RawTimeOfDay = (int)P3RTimeOfDay.DarkHour;
         harness.PlayerLevel = 1;
+        harness.Yen = 3000;
         harness.RawSequenceId = (int)P3RSequenceType.Field;
         harness.FieldMajor = 104;
         harness.FieldMinor = 101;
-        var newGame = reader.ReadState();
-        Assert.Equal(string.Empty, newGame.ProtagonistName);
-        Assert.DoesNotContain("Sakuya Shiomi", Mod.BuildPresence(newGame, config, SessionStart, null).State ?? string.Empty);
+        var newGameBeforeNaming = reader.ReadState();
+        Assert.Equal(string.Empty, newGameBeforeNaming.ProtagonistName);
+        Assert.Equal("04/06 (Mon) - Dark Hour | Lv. 1", Mod.BuildPresence(newGameBeforeNaming, config, SessionStart, null).State);
+
+        // Once the player enters their name at Iwatodai Dorm, it appears immediately.
+        harness.ProtagonistName = "Makoto Yuki";
+        var afterNaming = reader.ReadState();
+        Assert.Equal("Makoto Yuki", afterNaming.ProtagonistName);
+        Assert.Equal("04/06 (Mon) - Dark Hour | Makoto Yuki | Lv. 1", Mod.BuildPresence(afterNaming, config, SessionStart, null).State);
 
         // Switching to Episode Aigis resolves protagonist name to "Aigis".
         harness.IsEpisodeAigis = true;

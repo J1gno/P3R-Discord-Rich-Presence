@@ -653,6 +653,13 @@ public class PresenceTests
         System.Text.Encoding.UTF8.GetBytes("  結城\t\r\n 理  ").CopyTo(buf, 0x80);
         Assert.Equal("結城 理", P3RStateReader.DecodeHeroName(buf));
 
+        // Pre-naming New Game placeholder ("主人公" / "主人公 主人公") is suppressed until the player enters a name.
+        Array.Clear(buf);
+        System.Text.Encoding.UTF8.GetBytes("主人公").CopyTo(buf, 0x00);
+        System.Text.Encoding.UTF8.GetBytes("主人公").CopyTo(buf, 0x40);
+        System.Text.Encoding.UTF8.GetBytes("主人公 主人公").CopyTo(buf, 0x80);
+        Assert.Equal(string.Empty, P3RStateReader.DecodeHeroName(buf));
+
         // Empty or short buffer returns empty string safely.
         Array.Clear(buf);
         Assert.Equal(string.Empty, P3RStateReader.DecodeHeroName(buf));
